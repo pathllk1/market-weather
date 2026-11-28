@@ -3,10 +3,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 function loadEnv() {
+  const env = { ...process.env }
   const envPath = path.resolve(process.cwd(), '.env')
-  if (!fs.existsSync(envPath)) return {}
+  if (!fs.existsSync(envPath)) return env
   const content = fs.readFileSync(envPath, 'utf-8')
-  const env = {}
   for (const line of content.split('\n')) {
     const trimmed = line.trim()
     if (!trimmed || trimmed.startsWith('#')) continue
@@ -17,7 +17,7 @@ function loadEnv() {
       if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith('\'') && val.endsWith('\''))) {
         val = val.slice(1, -1)
       }
-      env[key] = val
+      if (!env[key]) env[key] = val
     }
   }
   return env
@@ -34,51 +34,120 @@ async function runDeepAudit() {
   console.log('       TURSO DATABASE DEEP FORENSIC AUDIT: ZERO & NULL ROOT CAUSES')
   console.log('='.repeat(80))
 
-  // 1. Audit the 195 NULL Weather rows
-  console.log('\n--- 1. FORENSIC AUDIT: 195 NULL WEATHER ROWS ---')
-  const nullWeatherRes = await client.execute(`
-    SELECT 
-      city, state, 
-      COUNT(*) as null_weather_count,
-      MIN(timestamp_utc) as earliest_incident,
-      MAX(timestamp_utc) as latest_incident,
-      ROUND(AVG(us_aqi), 1) as avg_aqi_during_null_weather
+  // 0. Overall NULL pattern summary
+  const nullPatterns = await client.execute(`
+    SELECT
+      COUNT(CASE WHEN temperature IS NULL AND us_aqi IS NOT NULL THEN 1 END) as weather_only_null,
+      COUNT(CASE WHEN temperature IS NOT NULL AND us_aqi IS NULL THEN 1 END) as aqi_only_null,
+      COUNT(CASE WHEN temperature IS NULL AND us_aqi IS NULL THEN 1 END) as both_null,
+      COUNT(CASE WHEN temperature IS NULL OR apparent_temperature IS NULL OR relative_humidity IS NULL OR precipitation IS NULL OR wind_speed IS NULL OR weather_code IS NULL OR us_aqi IS NULL OR pm2_5 IS NULL OR pm10 IS NULL OR carbon_monoxide IS NULL OR nitrogen_dioxide IS NULL OR sulphur_dioxide IS NULL OR ozone IS NULL OR latitude IS NULL OR longitude IS NULL THEN 1 END) as total_any_null
     FROM weather_aqi
-    WHERE temperature IS NULL
-    GROUP BY city, state
-    ORDER BY null_weather_count DESC
   `)
-  console.log(`Cities affected by NULL weather metrics (Total rows: 195):`)
-  console.table(nullWeatherRes.rows)
+  const np = nullPatterns.rows[0]
+  const totalWeatherNull = Number(np.weather_only_null || 0) + Number(np.both_null || 0)
+  const totalAqiNull = Number(np.aqi_only_null || 0) + Number(np.both_null || 0)
+  const totalAnyNull = Number(np.total_any_null || 0)
 
-  // Sample of these NULL weather rows
-  const sampleNullWeather = await client.execute(`
-    SELECT id, city, state, timestamp_utc, timestamp_local, temperature, relative_humidity, us_aqi, pm2_5, pm10
-    FROM weather_aqi
-    WHERE temperature IS NULL
-    LIMIT 5
-  `)
-  console.log('Sample records with NULL weather data:')
-  console.table(sampleNullWeather.rows)
+  console.log('\n--- 0. CORRUPTED NULL SUMMARY ---')
+  console.table([np])
 
-  // 2. Audit the 3 NULL AQI rows
-  console.log('\n--- 2. FORENSIC AUDIT: 3 NULL AIR QUALITY ROWS ---')
-  const nullAqiRes = await client.execute(`
-    SELECT id, city, state, timestamp_utc, timestamp_local, temperature, relative_humidity, us_aqi, pm2_5, pm10
-    FROM weather_aqi
-    WHERE us_aqi IS NULL
-  `)
-  console.table(nullAqiRes.rows)
+  // 1. Audit NULL Weather rows
+  console.log(`\n--- 1. FORENSIC AUDIT: ${totalWeatherNull} NULL WEATHER ROWS ---`)
+  if (totalWeatherNull > 0) {
+    const nullWeatherRes = await client.execute(`
+      SELECT 
+        city, state, 
+        COUNT(*) as null_weather_count,
+        MIN(timestamp_utc) as earliest_incident,
+        MAX(timestamp_utc) as latest_incident,
+        ROUND(AVG(us_aqi), 1) as avg_aqi_during_null_weather
+      FROM weather_aqi
+      WHERE temperature IS NULL
+      GROUP BY city, state
+      ORDER BY null_weather_count DESC
+      LIMIT 25
+    `)
+    console.log(`Top cities affected by NULL weather metrics (Total rows: ${totalWeatherNull}):`)
+    console.table(nullWeatherRes.rows)
 
-  // 3. Audit the 11 Exact Zero Temperature rows
-  console.log('\n--- 3. FORENSIC AUDIT: 11 EXACT ZERO (0.0°C) TEMPERATURE ROWS ---')
+    const sampleNullWeather = await client.execute(`
+      SELECT id, city, state, timestamp_utc, timestamp_local, temperature, relative_humidity, us_aqi, pm2_5, pm10
+      FROM weather_aqi
+      WHERE temperature IS NULL
+      ORDER BY timestamp_utc DESC
+      LIMIT 10
+    `)
+    console.log('Latest sample records with NULL weather data:')
+    console.table(sampleNullWeather.rows)
+  } else {
+    console.log('No NULL weather rows found.')
+  }
+
+  // 2. Audit NULL AQI rows
+  console.log(`\n--- 2. FORENSIC AUDIT: ${totalAqiNull} NULL AIR QUALITY ROWS ---`)
+  if (totalAqiNull > 0) {
+    const nullAqiByCity = await client.execute(`
+      SELECT 
+        city, state,
+        COUNT(*) as null_aqi_count,
+        MIN(timestamp_utc) as earliest_incident,
+        MAX(timestamp_utc) as latest_incident
+      FROM weather_aqi
+      WHERE us_aqi IS NULL
+      GROUP BY city, state
+      ORDER BY null_aqi_count DESC
+      LIMIT 25
+    `)
+    console.table(nullAqiByCity.rows)
+
+    const sampleNullAqi = await client.execute(`
+      SELECT id, city, state, timestamp_utc, timestamp_local, temperature, relative_humidity, us_aqi, pm2_5, pm10
+      FROM weather_aqi
+      WHERE us_aqi IS NULL
+      ORDER BY timestamp_utc DESC
+      LIMIT 10
+    `)
+    console.log('Latest sample records with NULL AQI data:')
+    console.table(sampleNullAqi.rows)
+  } else {
+    console.log('No NULL air quality rows found.')
+  }
+
+  // 2b. Daily NULL breakdown
+  if (totalAnyNull > 0) {
+    console.log('\n--- 2B. NULL INCIDENCE BY DATE (UTC) ---')
+    const nullsByDate = await client.execute(`
+      SELECT
+        SUBSTR(timestamp_utc, 1, 10) as date_utc,
+        COUNT(CASE WHEN temperature IS NULL THEN 1 END) as null_weather,
+        COUNT(CASE WHEN us_aqi IS NULL THEN 1 END) as null_aqi,
+        COUNT(CASE WHEN temperature IS NULL AND us_aqi IS NULL THEN 1 END) as null_both,
+        COUNT(*) as total_rows
+      FROM weather_aqi
+      GROUP BY date_utc
+      HAVING null_weather > 0 OR null_aqi > 0
+      ORDER BY date_utc DESC
+    `)
+    console.table(nullsByDate.rows)
+  }
+
+  // 3. Audit Exact Zero Temperature & Apparent Temperature rows
   const zeroTempRes = await client.execute(`
     SELECT id, city, state, timestamp_utc, timestamp_local, temperature, apparent_temperature, relative_humidity, precipitation, wind_speed, weather_code, us_aqi
     FROM weather_aqi
-    WHERE temperature = 0
+    WHERE temperature = 0 OR apparent_temperature = 0
     ORDER BY timestamp_utc DESC
   `)
-  console.table(zeroTempRes.rows)
+  console.log(`\n--- 3. FORENSIC AUDIT: ${zeroTempRes.rows.length} EXACT ZERO (0.0°C) TEMP / APPARENT TEMP ROWS ---`)
+  if (zeroTempRes.rows.length > 0) {
+    console.table(zeroTempRes.rows.slice(0, 25))
+    const suspiciousZeroTemp = zeroTempRes.rows.filter(r =>
+      (r.temperature === 0 && (r.apparent_temperature === 0 || r.relative_humidity === 0 || Math.abs(Number(r.apparent_temperature ?? 0)) > 10))
+      || (r.apparent_temperature === 0 && Math.abs(Number(r.temperature ?? 0)) > 10)
+    )
+    console.log(`Suspicious/corrupted zero-temp rows (mismatch or correlated 0s): ${suspiciousZeroTemp.length}`)
+    if (suspiciousZeroTemp.length > 0) console.table(suspiciousZeroTemp)
+  }
 
   // 4. Inconsistency check: weather_code = 0 while precipitation > 0
   console.log('\n--- 4. LOGICAL INCONSISTENCY AUDIT: weather_code vs precipitation ---')
@@ -112,22 +181,7 @@ async function runDeepAudit() {
   `)
   console.table(zeroGasesSummary.rows)
 
-  // Time-of-day distribution for zero ozone (Ozone titration occurs at night)
-  const zeroOzoneTimeOfDay = await client.execute(`
-    SELECT 
-      SUBSTR(timestamp_utc, 12, 2) as utc_hour,
-      COUNT(*) as zero_ozone_readings
-    FROM weather_aqi
-    WHERE ozone = 0
-    GROUP BY utc_hour
-    ORDER BY zero_ozone_readings DESC
-    LIMIT 10
-  `)
-  console.log('Top UTC hours when Ozone is recorded as 0 (night vs day photochemical behavior):')
-  console.table(zeroOzoneTimeOfDay.rows)
-
-  // 6. Audit of historical_candles table in Turso (432,101 rows)
-  console.log('\n--- 6. AUDIT: historical_candles TABLE (432,101 Rows) ---')
+  // 6. Audit of historical_candles table in Turso
   const candlesAudit = await client.execute(`
     SELECT 
       COUNT(*) as total_candles,
@@ -144,12 +198,10 @@ async function runDeepAudit() {
       COUNT(CASE WHEN low > close OR low > open THEN 1 END) as invalid_low
     FROM historical_candles
   `)
+  console.log(`\n--- 6. AUDIT: historical_candles TABLE (${Number(candlesAudit.rows[0]?.total_candles || 0).toLocaleString()} Rows) ---`)
   console.table(candlesAudit.rows)
 
-  // 7. Audit of technical_analysis table (563 rows)
-  console.log('\n--- 7. AUDIT: technical_analysis TABLE (563 Rows) ---')
-  const techPragma = await client.execute('PRAGMA table_info(technical_analysis)')
-  console.log('Columns in technical_analysis:', techPragma.rows.map(r => r.name).join(', '))
+  // 7. Audit of technical_analysis table
   const techAudit = await client.execute(`
     SELECT 
       COUNT(*) as total_records,
@@ -158,12 +210,10 @@ async function runDeepAudit() {
       COUNT(CASE WHEN current_price = 0 THEN 1 END) as zero_current_price
     FROM technical_analysis
   `)
+  console.log(`\n--- 7. AUDIT: technical_analysis TABLE (${Number(techAudit.rows[0]?.total_records || 0).toLocaleString()} Rows) ---`)
   console.table(techAudit.rows)
 
-  // 8. Audit of ai_technical_reviews table (344 rows)
-  console.log('\n--- 8. AUDIT: ai_technical_reviews TABLE (344 Rows) ---')
-  const aiPragma = await client.execute('PRAGMA table_info(ai_technical_reviews)')
-  console.log('Columns in ai_technical_reviews:', aiPragma.rows.map(r => r.name).join(', '))
+  // 8. Audit of ai_technical_reviews table
   const aiAudit = await client.execute(`
     SELECT 
       COUNT(*) as total_reviews,
@@ -173,6 +223,7 @@ async function runDeepAudit() {
       COUNT(CASE WHEN executive_summary IS NULL OR executive_summary = '' THEN 1 END) as blank_summary
     FROM ai_technical_reviews
   `)
+  console.log(`\n--- 8. AUDIT: ai_technical_reviews TABLE (${Number(aiAudit.rows[0]?.total_reviews || 0).toLocaleString()} Rows) ---`)
   console.table(aiAudit.rows)
 
   console.log('\n' + '='.repeat(80))

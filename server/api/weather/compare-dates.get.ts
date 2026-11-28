@@ -1,6 +1,6 @@
 import { defineEventHandler, getQuery, createError } from 'h3'
 import { getTursoClient } from '../../utils/turso'
-import { getAqiCategoryInfo } from '../../utils/weather'
+import { getAqiCategoryInfo, VALID_WEATHER_AQI_WHERE } from '../../utils/weather'
 import type { AqiCategoryInfo } from '~/types/weather'
 
 export interface DayWeatherSummary {
@@ -77,7 +77,7 @@ export default defineEventHandler(async (event) => {
     const datesRes = await db.execute({
       sql: `SELECT DISTINCT DATE(timestamp_utc) as d
             FROM weather_aqi
-            WHERE city = ?
+            WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
             ORDER BY d DESC
             LIMIT 60;`,
       args: [primaryCity]
@@ -118,7 +118,7 @@ export default defineEventHandler(async (event) => {
                    AVG(pm2_5) as avgPm25,
                    AVG(pm10) as avgPm10
             FROM weather_aqi
-            WHERE city IN (${cityPlaceholders}) AND DATE(timestamp_utc) IN (?, ?)
+            WHERE city IN (${cityPlaceholders}) AND DATE(timestamp_utc) IN (?, ?) AND ${VALID_WEATHER_AQI_WHERE}
             GROUP BY city, date
             ORDER BY city, date DESC;`,
       args: [...cityList, dateA, dateB]
@@ -171,7 +171,7 @@ export default defineEventHandler(async (event) => {
                    pm2_5,
                    pm10
             FROM weather_aqi
-            WHERE city IN (${cityPlaceholders}) AND DATE(timestamp_utc) IN (?, ?)
+            WHERE city IN (${cityPlaceholders}) AND DATE(timestamp_utc) IN (?, ?) AND ${VALID_WEATHER_AQI_WHERE}
             ORDER BY city, timestamp_utc ASC;`,
       args: [...cityList, dateA, dateB]
     })

@@ -15,6 +15,19 @@ import type {
   StatMetric
 } from '~/types/weather'
 
+export const VALID_WEATHER_AQI_WHERE = `
+  temperature IS NOT NULL
+  AND apparent_temperature IS NOT NULL
+  AND relative_humidity IS NOT NULL
+  AND relative_humidity > 0
+  AND us_aqi IS NOT NULL
+  AND us_aqi > 0
+  AND pm2_5 IS NOT NULL
+  AND pm2_5 > 0
+  AND pm10 IS NOT NULL
+  AND pm10 > 0
+`
+
 export function getAqiCategoryInfo(aqi: number): AqiCategoryInfo {
   if (aqi <= 50) {
     return {
@@ -194,20 +207,22 @@ export async function getLatestWeatherSnapshots(forceRefresh = false): Promise<{
 
   const db = getTursoClient()
 
-  // 1. Fetch latest row dynamically for each city
+  // 1. Fetch latest valid row dynamically for each city
   const rowsRes = await db.execute(`
     SELECT w.*
     FROM weather_aqi w
     INNER JOIN (
       SELECT city, MAX(timestamp_utc) as max_ts
       FROM weather_aqi
+      WHERE ${VALID_WEATHER_AQI_WHERE}
       GROUP BY city
     ) latest ON w.city = latest.city AND w.timestamp_utc = latest.max_ts
+    WHERE ${VALID_WEATHER_AQI_WHERE}
     ORDER BY w.us_aqi DESC;
   `)
 
-  // 2. Fetch total count of records dynamically
-  const countRes = await db.execute('SELECT COUNT(*) as total FROM weather_aqi;')
+  // 2. Fetch total count of valid records dynamically
+  const countRes = await db.execute(`SELECT COUNT(*) as total FROM weather_aqi WHERE ${VALID_WEATHER_AQI_WHERE};`)
   const totalReadings = Number(countRes.rows[0]?.total ?? 0)
 
   const cities: CityLatestWeather[] = rowsRes.rows.map(mapRowToCityWeather)
@@ -298,7 +313,7 @@ export async function getCityWeatherHistory(city: string, range = '7d'): Promise
 
   // 1. Get city metadata and latest reading
   const latestRes = await db.execute({
-    sql: 'SELECT * FROM weather_aqi WHERE city = ? ORDER BY timestamp_utc DESC LIMIT 1;',
+    sql: `SELECT * FROM weather_aqi WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE} ORDER BY timestamp_utc DESC LIMIT 1;`,
     args: [city]
   })
 
@@ -322,7 +337,7 @@ export async function getCityWeatherHistory(city: string, range = '7d'): Promise
       SELECT timestamp_utc, timestamp_local, temperature, apparent_temperature, relative_humidity,
              precipitation, wind_speed, us_aqi, pm2_5, pm10, carbon_monoxide, nitrogen_dioxide, sulphur_dioxide, ozone
       FROM weather_aqi
-      WHERE city = ?
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
       ORDER BY timestamp_utc DESC
       LIMIT 24;
     `
@@ -332,7 +347,7 @@ export async function getCityWeatherHistory(city: string, range = '7d'): Promise
       SELECT timestamp_utc, timestamp_local, temperature, apparent_temperature, relative_humidity,
              precipitation, wind_speed, us_aqi, pm2_5, pm10, carbon_monoxide, nitrogen_dioxide, sulphur_dioxide, ozone
       FROM weather_aqi
-      WHERE city = ?
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
       ORDER BY timestamp_utc DESC
       LIMIT 168;
     `
@@ -355,7 +370,7 @@ export async function getCityWeatherHistory(city: string, range = '7d'): Promise
         ROUND(AVG(sulphur_dioxide), 1) as sulphur_dioxide,
         ROUND(AVG(ozone), 0) as ozone
       FROM weather_aqi
-      WHERE city = ?
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
       GROUP BY SUBSTR(timestamp_utc, 1, 10), (CAST(SUBSTR(timestamp_utc, 12, 2) AS INTEGER) / 6)
       ORDER BY timestamp_utc DESC
       LIMIT 120;
@@ -380,7 +395,7 @@ export async function getCityWeatherHistory(city: string, range = '7d'): Promise
         ROUND(AVG(sulphur_dioxide), 1) as sulphur_dioxide,
         ROUND(AVG(ozone), 0) as ozone
       FROM weather_aqi
-      WHERE city = ?
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
       GROUP BY SUBSTR(timestamp_utc, 1, 10)
       ORDER BY timestamp_utc DESC
       LIMIT ${limit};
@@ -485,7 +500,9 @@ export async function getNationalHourlyTrends(hours = 24): Promise<NationalHourl
         COUNT(DISTINCT city) as reporting_cities,
         COUNT(*) as sample_count
       FROM weather_aqi
+      WHERE ${VALID_WEATHER_AQI_WHERE}
       GROUP BY hour_slot
+      HAVING COUNT(DISTINCT city) >= MAX(1, CAST((SELECT COUNT(DISTINCT city) FROM weather_aqi WHERE ${VALID_WEATHER_AQI_WHERE}) * 0.9 AS INTEGER))
       ORDER BY hour_slot DESC
       LIMIT ?;
     `,
@@ -645,7 +662,7 @@ export async function getCityWeatherStats(city: string): Promise<CityWeatherStat
     sql: `
       SELECT city, state, COUNT(*) as cnt, MIN(timestamp_utc) as first_ts, MAX(timestamp_utc) as last_ts
       FROM weather_aqi
-      WHERE city = ?
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
       GROUP BY city, state;
     `,
     args: [city]
@@ -685,7 +702,7 @@ export async function getCityWeatherStats(city: string): Promise<CityWeatherStat
         ROUND(AVG(wind_speed), 1) as avg_wind,
         ROUND(SUM(precipitation), 1) as total_rain
       FROM weather_aqi
-      WHERE city = ?
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
       GROUP BY DATE(timestamp_utc)
       ORDER BY period DESC
       LIMIT 7;
@@ -722,7 +739,7 @@ export async function getCityWeatherStats(city: string): Promise<CityWeatherStat
         ROUND(SUM(precipitation), 1) as total_rain
       FROM (
         SELECT * FROM weather_aqi
-        WHERE city = ?
+        WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
         ORDER BY timestamp_utc DESC
         LIMIT 168
       );
@@ -761,7 +778,7 @@ export async function getCityWeatherStats(city: string): Promise<CityWeatherStat
         ROUND(AVG(wind_speed), 1) as avg_wind,
         ROUND(SUM(precipitation), 1) as total_rain
       FROM weather_aqi
-      WHERE city = ?
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
       GROUP BY SUBSTR(timestamp_utc, 1, 7)
       ORDER BY period DESC;
     `,
@@ -798,7 +815,7 @@ export async function getCityWeatherStats(city: string): Promise<CityWeatherStat
         ROUND(AVG(wind_speed), 1) as avg_wind,
         ROUND(SUM(precipitation), 1) as total_rain
       FROM weather_aqi
-      WHERE city = ?
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
       GROUP BY SUBSTR(timestamp_utc, 1, 4)
       ORDER BY period DESC;
     `,
@@ -808,27 +825,27 @@ export async function getCityWeatherStats(city: string): Promise<CityWeatherStat
 
   // 5. Extremes & Records
   const hottestRes = await db.execute({
-    sql: 'SELECT temperature, apparent_temperature, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? ORDER BY temperature DESC LIMIT 1;',
+    sql: `SELECT temperature, apparent_temperature, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE} ORDER BY temperature DESC LIMIT 1;`,
     args: [city]
   })
   const coldestRes = await db.execute({
-    sql: 'SELECT temperature, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? ORDER BY temperature ASC LIMIT 1;',
+    sql: `SELECT temperature, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE} ORDER BY temperature ASC LIMIT 1;`,
     args: [city]
   })
   const highAqiRes = await db.execute({
-    sql: 'SELECT us_aqi, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? ORDER BY us_aqi DESC LIMIT 1;',
+    sql: `SELECT us_aqi, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE} ORDER BY us_aqi DESC LIMIT 1;`,
     args: [city]
   })
   const lowAqiRes = await db.execute({
-    sql: 'SELECT us_aqi, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? ORDER BY us_aqi ASC LIMIT 1;',
+    sql: `SELECT us_aqi, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE} ORDER BY us_aqi ASC LIMIT 1;`,
     args: [city]
   })
   const rainRes = await db.execute({
-    sql: 'SELECT precipitation, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? ORDER BY precipitation DESC LIMIT 1;',
+    sql: `SELECT precipitation, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE} AND precipitation IS NOT NULL ORDER BY precipitation DESC LIMIT 1;`,
     args: [city]
   })
   const windRes = await db.execute({
-    sql: 'SELECT wind_speed, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? ORDER BY wind_speed DESC LIMIT 1;',
+    sql: `SELECT wind_speed, timestamp_local, timestamp_utc FROM weather_aqi WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE} AND wind_speed IS NOT NULL ORDER BY wind_speed DESC LIMIT 1;`,
     args: [city]
   })
 
@@ -855,7 +872,7 @@ export async function getCityWeatherStats(city: string): Promise<CityWeatherStat
         ROUND(AVG(us_aqi), 0) as avg_aqi,
         ROUND(AVG(relative_humidity), 0) as avg_humidity
       FROM weather_aqi
-      WHERE city = ?
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE}
       GROUP BY time_slot;
     `,
     args: [city]
@@ -894,7 +911,7 @@ export async function getCityWeatherStats(city: string): Promise<CityWeatherStat
         COUNT(CASE WHEN us_aqi > 300 THEN 1 END) as haz_cnt,
         COUNT(*) as total_cnt
       FROM weather_aqi
-      WHERE city = ?;
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE};
     `,
     args: [city]
   })
@@ -964,7 +981,7 @@ export async function getCityWeatherStats(city: string): Promise<CityWeatherStat
         ROUND(MIN(sulphur_dioxide), 1) as min_so2, ROUND(MAX(sulphur_dioxide), 1) as max_so2, ROUND(AVG(sulphur_dioxide), 1) as avg_so2,
         ROUND(MIN(ozone), 0) as min_o3, ROUND(MAX(ozone), 0) as max_o3, ROUND(AVG(ozone), 0) as avg_o3
       FROM weather_aqi
-      WHERE city = ?;
+      WHERE city = ? AND ${VALID_WEATHER_AQI_WHERE};
     `,
     args: [city]
   })
