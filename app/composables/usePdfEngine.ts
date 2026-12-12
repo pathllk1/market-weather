@@ -1,6 +1,6 @@
 import { ref } from 'vue'
-import { PDFDocument, rgb, degrees, StandardFonts } from 'pdf-lib'
-import { getDocumentProxy, renderPageAsImage, extractTextItems } from 'unpdf'
+import { PDFDocument, PDFDict, PDFRef, PDFName, PDFRawStream, PDFArray, PDFNumber, rgb, degrees, StandardFonts } from 'pdf-lib'
+import { getDocumentProxy, getResolvedPDFJS, renderPageAsImage, extractTextItems } from 'unpdf'
 import ExcelJS from 'exceljs'
 import { Document, Paragraph, TextRun, Table, TableRow, TableCell, HeadingLevel, WidthType, BorderStyle, AlignmentType, PageBreak, Packer } from 'docx'
 import JSZip from 'jszip'
@@ -101,8 +101,34 @@ export function usePdfEngine() {
   const statusMessage = ref('')
   const errorMessage = ref<string | null>(null)
 
+  const MAX_CANVAS_DIM = 4096
+  const MAX_CANVAS_PIXELS = 12_000_000
+
+  function normalizeRotation(angle: number): number {
+    return (((angle % 360) + 360) % 360)
+  }
+
+  function computeSafeRenderScale(baseWidth: number, baseHeight: number, targetScale: number): number {
+    const w = Math.max(1, baseWidth)
+    const h = Math.max(1, baseHeight)
+    const maxDimScale = Math.min(MAX_CANVAS_DIM / w, MAX_CANVAS_DIM / h)
+    const maxAreaScale = Math.sqrt(MAX_CANVAS_PIXELS / (w * h))
+    return Math.max(0.1, Math.min(targetScale, maxDimScale, maxAreaScale))
+  }
+
+  async function loadEditablePdf(buffer: Uint8Array, operationLabel: string): Promise<PDFDocument> {
+    if (buffer.byteLength === 0) {
+      throw new Error('The selected PDF file is empty (0 bytes).')
+    }
+    const doc = await PDFDocument.load(buffer, { ignoreEncryption: true })
+    if (doc.isEncrypted) {
+      throw new Error(`Cannot ${operationLabel}: encrypted or password-protected PDFs cannot be modified directly without corrupting content.`)
+    }
+    return doc
+  }
+
   // 1. Merge Multiple PDFs into a single document
-  async function mergePdfs(files: File[]): Promise<Uint8Array> {
+  async function mergePdfs(files: Array<File | { file: File; rotation?: number }>): Promise<Uint8Array> {
     isProcessing.value = true
     errorMessage.value = null
     progressPercent.value = 5
@@ -112,12 +138,21 @@ export function usePdfEngine() {
       const mergedDoc = await PDFDocument.create()
 
       for (let i = 0; i < files.length; i++) {
-        const file = files[i]!
+        const entry = files[i]!
+        const file = entry instanceof File ? entry : entry.file
+        const extraRotation = entry instanceof File ? 0 : (entry.rotation || 0)
+
         statusMessage.value = `Importing ${file.name} (${i + 1}/${files.length})...`
-        const buffer = await file.arrayBuffer()
-        const srcDoc = await PDFDocument.load(buffer, { ignoreEncryption: true })
+        const buffer = new Uint8Array(await file.arrayBuffer())
+        const srcDoc = await loadEditablePdf(buffer, `merge "${file.name}"`)
         const copiedPages = await mergedDoc.copyPages(srcDoc, srcDoc.getPageIndices())
-        copiedPages.forEach(page => mergedDoc.addPage(page))
+        copiedPages.forEach((page) => {
+          if (extraRotation !== 0) {
+            const currentRotation = page.getRotation().angle
+            page.setRotation(degrees(normalizeRotation(currentRotation + extraRotation)))
+          }
+          mergedDoc.addPage(page)
+        })
         progressPercent.value = Math.round(((i + 1) / files.length) * 85)
       }
 
@@ -142,8 +177,8 @@ export function usePdfEngine() {
     statusMessage.value = 'Parsing page selection...'
 
     try {
-      const buffer = await file.arrayBuffer()
-      const srcDoc = await PDFDocument.load(buffer, { ignoreEncryption: true })
+      const buffer = new Uint8Array(await file.arrayBuffer())
+      const srcDoc = await loadEditablePdf(buffer, 'split this PDF')
       const newDoc = await PDFDocument.create()
       const totalPages = srcDoc.getPageCount()
 
@@ -178,8 +213,8 @@ export function usePdfEngine() {
     statusMessage.value = 'Loading document for rotation...'
 
     try {
-      const buffer = await file.arrayBuffer()
-      const doc = await PDFDocument.load(buffer, { ignoreEncryption: true })
+      const buffer = new Uint8Array(await file.arrayBuffer())
+      const doc = await loadEditablePdf(buffer, 'rotate this PDF')
       const pages = doc.getPages()
 
       statusMessage.value = 'Applying orientation adjustments...'
@@ -188,7 +223,7 @@ export function usePdfEngine() {
         const deltaRotation = pageRotations.get(pageNumber) || 0
         if (deltaRotation !== 0) {
           const currentRotation = page.getRotation().angle
-          page.setRotation(degrees((currentRotation + deltaRotation) % 360))
+          page.setRotation(degrees(normalizeRotation(currentRotation + deltaRotation)))
         }
       })
       progressPercent.value = 75
@@ -222,8 +257,8 @@ export function usePdfEngine() {
         throw new Error('At least one page must remain in the document.')
       }
 
-      const buffer = await file.arrayBuffer()
-      const srcDoc = await PDFDocument.load(buffer, { ignoreEncryption: true })
+      const buffer = new Uint8Array(await file.arrayBuffer())
+      const srcDoc = await loadEditablePdf(buffer, 'organize this PDF')
       const newDoc = await PDFDocument.create()
 
       statusMessage.value = `Assembling ${activePages.length} pages in custom order...`
@@ -234,7 +269,7 @@ export function usePdfEngine() {
         const rot = activePages[idx]?.rotation || 0
         if (rot !== 0) {
           const currentRotation = page.getRotation().angle
-          page.setRotation(degrees((currentRotation + rot) % 360))
+          page.setRotation(degrees(normalizeRotation(currentRotation + rot)))
         }
         newDoc.addPage(page)
       })
@@ -261,8 +296,8 @@ export function usePdfEngine() {
     statusMessage.value = 'Loading document pages...'
 
     try {
-      const buffer = await file.arrayBuffer()
-      const doc = await PDFDocument.load(buffer, { ignoreEncryption: true })
+      const buffer = new Uint8Array(await file.arrayBuffer())
+      const doc = await loadEditablePdf(buffer, 'remove pages from this PDF')
       const totalPages = doc.getPageCount()
 
       // Sort descending so indices do not shift while deleting
@@ -301,14 +336,16 @@ export function usePdfEngine() {
     statusMessage.value = 'Preparing watermark overlay...'
 
     try {
-      const buffer = await file.arrayBuffer()
-      const doc = await PDFDocument.load(buffer, { ignoreEncryption: true })
+      const buffer = new Uint8Array(await file.arrayBuffer())
+      const doc = await loadEditablePdf(buffer, 'watermark this PDF')
       const font = await doc.embedFont(StandardFonts.HelveticaBold)
       const pages = doc.getPages()
 
       const text = options.text || 'CONFIDENTIAL'
       const opacity = options.opacity ?? 0.25
-      const angle = degrees(options.angle ?? -45)
+      const angleDeg = options.angle ?? -45
+      const angle = degrees(angleDeg)
+      const angleRad = (angleDeg * Math.PI) / 180
       const fontSize = options.fontSize ?? 48
       const color = options.color
         ? rgb(options.color.r / 255, options.color.g / 255, options.color.b / 255)
@@ -316,12 +353,15 @@ export function usePdfEngine() {
 
       const textWidth = font.widthOfTextAtSize(text, fontSize)
       const textHeight = font.heightAtSize(fontSize)
+      const cosA = Math.cos(angleRad)
+      const sinA = Math.sin(angleRad)
 
       statusMessage.value = `Watermarking ${pages.length} pages...`
       pages.forEach((page, idx) => {
         const { width, height } = page.getSize()
-        const x = (width - textWidth) / 2
-        const y = (height - textHeight) / 2
+        // Center rotated text bounding center onto page center
+        const x = width / 2 - ((textWidth / 2) * cosA - (textHeight / 2) * sinA)
+        const y = height / 2 - ((textWidth / 2) * sinA + (textHeight / 2) * cosA)
 
         page.drawText(text, {
           x,
@@ -356,8 +396,8 @@ export function usePdfEngine() {
     statusMessage.value = 'Preparing page counter...'
 
     try {
-      const buffer = await file.arrayBuffer()
-      const doc = await PDFDocument.load(buffer, { ignoreEncryption: true })
+      const buffer = new Uint8Array(await file.arrayBuffer())
+      const doc = await loadEditablePdf(buffer, 'add page numbers to this PDF')
       const font = await doc.embedFont(StandardFonts.Helvetica)
       const pages = doc.getPages()
       const totalPages = pages.length
@@ -408,8 +448,28 @@ export function usePdfEngine() {
     }
   }
 
+  // Convert non-PNG/JPG image (e.g. WebP) to PNG bytes via browser canvas
+  async function transcodeImageToPngBytes(file: File): Promise<ArrayBuffer> {
+    const bitmap = await createImageBitmap(file)
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, bitmap.width)
+    canvas.height = Math.max(1, bitmap.height)
+    try {
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        throw new Error(`Failed to create 2D canvas context for ${file.name}`)
+      }
+      ctx.drawImage(bitmap, 0, 0)
+      return await canvasToArrayBuffer(canvas, 'image/png', 1)
+    } finally {
+      bitmap.close()
+      canvas.width = 0
+      canvas.height = 0
+    }
+  }
+
   // 7. Convert Multiple Images to Single Consolidated PDF
-  async function imagesToPdf(imageFiles: File[]): Promise<Uint8Array> {
+  async function imagesToPdf(imageFiles: Array<File | { file: File; rotation?: number }>): Promise<Uint8Array> {
     isProcessing.value = true
     errorMessage.value = null
     progressPercent.value = 10
@@ -419,15 +479,35 @@ export function usePdfEngine() {
       const doc = await PDFDocument.create()
 
       for (let i = 0; i < imageFiles.length; i++) {
-        const f = imageFiles[i]!
+        const entry = imageFiles[i]!
+        const f = entry instanceof File ? entry : entry.file
+        const rotation = entry instanceof File ? 0 : normalizeRotation(entry.rotation || 0)
+
         statusMessage.value = `Converting ${f.name} (${i + 1}/${imageFiles.length})...`
-        const buffer = await f.arrayBuffer()
+        const nameLower = f.name.toLowerCase()
+        const mimeLower = f.type.toLowerCase()
 
         let image
-        if (f.type === 'image/jpeg' || f.name.toLowerCase().endsWith('.jpg') || f.name.toLowerCase().endsWith('.jpeg')) {
-          image = await doc.embedJpg(buffer)
+        if (mimeLower === 'image/jpeg' || mimeLower === 'image/jpg' || nameLower.endsWith('.jpg') || nameLower.endsWith('.jpeg')) {
+          try {
+            const buffer = await f.arrayBuffer()
+            image = await doc.embedJpg(buffer)
+          } catch {
+            const pngBytes = await transcodeImageToPngBytes(f)
+            image = await doc.embedPng(pngBytes)
+          }
+        } else if (mimeLower === 'image/png' || nameLower.endsWith('.png')) {
+          try {
+            const buffer = await f.arrayBuffer()
+            image = await doc.embedPng(buffer)
+          } catch {
+            const pngBytes = await transcodeImageToPngBytes(f)
+            image = await doc.embedPng(pngBytes)
+          }
         } else {
-          image = await doc.embedPng(buffer)
+          // WebP, GIF, BMP, etc. -> transcode cleanly to PNG
+          const pngBytes = await transcodeImageToPngBytes(f)
+          image = await doc.embedPng(pngBytes)
         }
 
         const page = doc.addPage([image.width, image.height])
@@ -437,6 +517,9 @@ export function usePdfEngine() {
           width: image.width,
           height: image.height
         })
+        if (rotation !== 0) {
+          page.setRotation(degrees(rotation))
+        }
         progressPercent.value = Math.round(((i + 1) / imageFiles.length) * 85)
       }
 
@@ -458,15 +541,23 @@ export function usePdfEngine() {
     return new Promise((resolve, reject) => {
       canvas.toBlob(
         (blob) => {
-          if (blob) {
+          if (blob && blob.size > 0) {
             resolve(blob)
           } else {
             try {
               const dataUrl = canvas.toDataURL(mimeType, quality)
               const commaIdx = dataUrl.indexOf(',')
-              const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl
+              const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : ''
+              if (!base64) {
+                reject(new Error('Canvas encoding produced empty output (canvas dimensions may exceed browser limits).'))
+                return
+              }
               const binaryString = atob(base64)
               const len = binaryString.length
+              if (len === 0) {
+                reject(new Error('Canvas encoding produced 0 bytes.'))
+                return
+              }
               const bytes = new Uint8Array(len)
               for (let i = 0; i < len; i++) {
                 bytes[i] = binaryString.charCodeAt(i)
@@ -488,28 +579,424 @@ export function usePdfEngine() {
     return await blob.arrayBuffer()
   }
 
-  // 8. Compress PDF (3-Tier Dual-Engine: Lossless / Balanced / Extreme)
+  async function transformStreamBytes(
+    input: Uint8Array,
+    mode: 'deflate' | 'inflate'
+  ): Promise<Uint8Array | null> {
+    const StreamCtor = mode === 'deflate'
+      ? (typeof CompressionStream !== 'undefined' ? CompressionStream : null)
+      : (typeof DecompressionStream !== 'undefined' ? DecompressionStream : null)
+    if (!StreamCtor) return null
+
+    try {
+      const cs = new StreamCtor('deflate')
+      const reader = cs.readable.getReader()
+      const writer = cs.writable.getWriter()
+
+      // Read concurrently with writing to avoid TransformStream backpressure deadlock on streams >64KB
+      const readPromise = (async () => {
+        const chunks: Uint8Array[] = []
+        let totalLen = 0
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          if (value) {
+            chunks.push(value)
+            totalLen += value.byteLength
+          }
+        }
+        const result = new Uint8Array(totalLen)
+        let offset = 0
+        for (const chunk of chunks) {
+          result.set(chunk, offset)
+          offset += chunk.byteLength
+        }
+        return result
+      })()
+
+      const writePromise = (async () => {
+        try {
+          await writer.write(input.slice())
+          await writer.close()
+        } catch (err) {
+          await reader.cancel(err).catch(() => {})
+          throw err
+        }
+      })()
+
+      const [result] = await Promise.all([readPromise, writePromise])
+      return result
+    } catch {
+      return null
+    }
+  }
+
+  function getSingleFilterName(dict: PDFRawStream['dict'], context: PDFDocument['context']): PDFName | null {
+    const rawFilter = context.lookup(dict.get(PDFName.of('Filter')))
+    if (rawFilter instanceof PDFName) return rawFilter
+    if (rawFilter instanceof PDFArray && rawFilter.size() === 1) {
+      const first = context.lookup(rawFilter.get(0))
+      return first instanceof PDFName ? first : null
+    }
+    return null
+  }
+
+  function getColorSpaceChannels(dict: PDFRawStream['dict'], context: PDFDocument['context']): 1 | 3 | null {
+    const cs = context.lookup(dict.get(PDFName.of('ColorSpace')))
+    if (cs === PDFName.of('DeviceRGB')) return 3
+    if (cs === PDFName.of('DeviceGray')) return 1
+    if (cs instanceof PDFArray && cs.size() >= 2 && context.lookup(cs.get(0)) === PDFName.of('ICCBased')) {
+      const iccStream = context.lookup(cs.get(1))
+      if (iccStream instanceof PDFRawStream) {
+        const nObj = iccStream.dict.get(PDFName.of('N'))
+        if (nObj instanceof PDFNumber) {
+          const n = nObj.asNumber()
+          if (n === 1 || n === 3) return n
+        }
+      }
+    }
+    return null
+  }
+
+  async function recompressImageStream(
+    obj: PDFRawStream,
+    context: PDFDocument['context'],
+    maxDim: number,
+    quality: number
+  ): Promise<{ bytes: Uint8Array; width: number; height: number } | null> {
+    if (typeof document === 'undefined' || typeof createImageBitmap === 'undefined') return null
+
+    const dict = obj.dict
+    if (
+      dict.has(PDFName.of('SMask'))
+      || dict.has(PDFName.of('Mask'))
+      || dict.get(PDFName.of('ImageMask')) === context.obj(true)
+      || dict.has(PDFName.of('Decode'))
+    ) {
+      return null
+    }
+
+    const filterName = getSingleFilterName(dict, context)
+    const channels = getColorSpaceChannels(dict, context)
+    if (!channels) return null
+
+    const widthObj = context.lookup(dict.get(PDFName.of('Width')))
+    const heightObj = context.lookup(dict.get(PDFName.of('Height')))
+    const origW = widthObj instanceof PDFNumber ? widthObj.asNumber() : 0
+    const origH = heightObj instanceof PDFNumber ? heightObj.asNumber() : 0
+    if (origW <= 0 || origH <= 0) return null
+
+    // Skip tiny icons/spacers that won't save meaningful space
+    if (obj.contents.byteLength < 4096) return null
+
+    let bitmap: ImageBitmap | null = null
+    try {
+      if (filterName === PDFName.of('DCTDecode')) {
+        const blob = new Blob([obj.contents.slice()], { type: 'image/jpeg' })
+        bitmap = await createImageBitmap(blob)
+      } else if (filterName === PDFName.of('FlateDecode') && !dict.has(PDFName.of('DecodeParms'))) {
+        const bpcObj = context.lookup(dict.get(PDFName.of('BitsPerComponent')))
+        const bpc = bpcObj instanceof PDFNumber ? bpcObj.asNumber() : 8
+        if (bpc !== 8) return null
+
+        const rawPixels = await transformStreamBytes(obj.contents, 'inflate')
+        if (!rawPixels || rawPixels.byteLength !== origW * origH * channels) return null
+
+        const rgba = new Uint8ClampedArray(origW * origH * 4)
+        if (channels === 3) {
+          for (let i = 0, j = 0; i < rawPixels.byteLength; i += 3, j += 4) {
+            rgba[j] = rawPixels[i]!
+            rgba[j + 1] = rawPixels[i + 1]!
+            rgba[j + 2] = rawPixels[i + 2]!
+            rgba[j + 3] = 255
+          }
+        } else {
+          for (let i = 0, j = 0; i < rawPixels.byteLength; i++, j += 4) {
+            const g = rawPixels[i]!
+            rgba[j] = g
+            rgba[j + 1] = g
+            rgba[j + 2] = g
+            rgba[j + 3] = 255
+          }
+        }
+        const imgData = new ImageData(rgba, origW, origH)
+        bitmap = await createImageBitmap(imgData)
+      } else {
+        return null
+      }
+
+      const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height))
+      const targetW = Math.max(1, Math.round(bitmap.width * scale))
+      const targetH = Math.max(1, Math.round(bitmap.height * scale))
+
+      const canvas = document.createElement('canvas')
+      canvas.width = targetW
+      canvas.height = targetH
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return null
+
+      try {
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, targetW, targetH)
+        ctx.drawImage(bitmap, 0, 0, targetW, targetH)
+        const jpegBuffer = await canvasToArrayBuffer(canvas, 'image/jpeg', quality)
+        const jpegBytes = new Uint8Array(jpegBuffer)
+        if (jpegBytes.byteLength === 0 || jpegBytes.byteLength >= obj.contents.byteLength * 0.92) {
+          return null
+        }
+        return { bytes: jpegBytes, width: targetW, height: targetH }
+      } finally {
+        canvas.width = 0
+        canvas.height = 0
+      }
+    } catch {
+      return null
+    } finally {
+      bitmap?.close()
+    }
+  }
+
+  function hashStreamBytes(buf: Uint8Array): string {
+    let h1 = 0x811c9dc5
+    let h2 = 0x9e3779b9
+    const step = Math.max(1, Math.floor(buf.length / 256))
+    for (let i = 0; i < buf.length; i += step) {
+      const b = buf[i]!
+      h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0
+      h2 = Math.imul(h2 ^ b, 0x85ebca6b) >>> 0
+    }
+    return `${buf.length}:${h1}:${h2}`
+  }
+
+  function streamsBytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+    if (a.byteLength !== b.byteLength) return false
+    for (let i = 0; i < a.byteLength; i++) {
+      if (a[i] !== b[i]) return false
+    }
+    return true
+  }
+
+  function getStreamDictSignature(dict: PDFDict): string {
+    const entries: string[] = []
+    for (const [k, v] of dict.entries()) {
+      if (k === PDFName.of('Length')) continue
+      entries.push(`${k.toString()}=${v.toString()}`)
+    }
+    entries.sort()
+    return entries.join('|')
+  }
+
+  function rewritePdfRefs(val: unknown, replacements: Map<PDFRef, PDFRef>) {
+    if (val instanceof PDFArray) {
+      for (let i = 0; i < val.size(); i++) {
+        const cur = val.get(i)
+        if (cur instanceof PDFRef) {
+          const rep = replacements.get(cur)
+          if (rep) val.set(i, rep)
+        } else {
+          rewritePdfRefs(cur, replacements)
+        }
+      }
+    } else if (val instanceof PDFDict) {
+      for (const [k, v] of val.entries()) {
+        if (v instanceof PDFRef) {
+          const rep = replacements.get(v)
+          if (rep) val.set(k, rep)
+        } else {
+          rewritePdfRefs(v, replacements)
+        }
+      }
+    }
+  }
+
+  /**
+   * Deduplicate identical PDFRawStream objects (e.g. duplicated embedded fonts, CMaps,
+   * Form XObjects, ICC profiles across merged documents) in-place.
+   */
+  async function deduplicatePdfStreams(doc: PDFDocument): Promise<number> {
+    let totalRemoved = 0
+
+    for (let pass = 0; pass < 3; pass++) {
+      const buckets = new Map<string, { ref: PDFRef; contents: Uint8Array }[]>()
+      const replacements = new Map<PDFRef, PDFRef>()
+
+      for (const [ref, obj] of doc.context.enumerateIndirectObjects()) {
+        if (obj instanceof PDFRawStream && obj.contents.byteLength >= 128) {
+          const objType = doc.context.lookup(obj.dict.get(PDFName.of('Type')))
+          if (objType === PDFName.of('ObjStm') || objType === PDFName.of('XRef')) continue
+
+          const key = `${hashStreamBytes(obj.contents)}::${getStreamDictSignature(obj.dict)}`
+          const list = buckets.get(key) || []
+          let matchedRef: PDFRef | null = null
+          for (const item of list) {
+            if (streamsBytesEqual(item.contents, obj.contents)) {
+              matchedRef = item.ref
+              break
+            }
+          }
+          if (matchedRef) {
+            replacements.set(ref, matchedRef)
+          } else {
+            list.push({ ref, contents: obj.contents })
+            buckets.set(key, list)
+          }
+        }
+      }
+
+      if (replacements.size === 0) break
+
+      for (const [, obj] of doc.context.enumerateIndirectObjects()) {
+        if (obj instanceof PDFDict || obj instanceof PDFArray) {
+          rewritePdfRefs(obj, replacements)
+        } else if (obj instanceof PDFRawStream) {
+          rewritePdfRefs(obj.dict, replacements)
+        }
+      }
+
+      for (const dupRef of replacements.keys()) {
+        doc.context.delete(dupRef)
+      }
+
+      totalRemoved += replacements.size
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+
+    return totalRemoved
+  }
+
+  function getPageVectorBytes(pageNode: PDFDict, context: PDFDocument['context']): number {
+    let total = 0
+    const contents = context.lookup(pageNode.get(PDFName.of('Contents')))
+    if (contents instanceof PDFRawStream) {
+      total += contents.contents.byteLength
+    } else if (contents instanceof PDFArray) {
+      for (let i = 0; i < contents.size(); i++) {
+        const part = context.lookup(contents.get(i))
+        if (part instanceof PDFRawStream) {
+          total += part.contents.byteLength
+        }
+      }
+    }
+
+    const resources = context.lookup(pageNode.get(PDFName.of('Resources')))
+    if (resources instanceof PDFDict) {
+      const xObjects = context.lookup(resources.get(PDFName.of('XObject')))
+      if (xObjects instanceof PDFDict) {
+        for (const [, ref] of xObjects.entries()) {
+          const xObj = context.lookup(ref)
+          if (xObj instanceof PDFRawStream) {
+            const subtype = context.lookup(xObj.dict.get(PDFName.of('Subtype')))
+            if (subtype === PDFName.of('Form')) {
+              total += xObj.contents.byteLength
+            }
+          }
+        }
+      }
+    }
+
+    return total
+  }
+
+  async function compactPdfSmart(
+    originalBuffer: Uint8Array,
+    options: { recompressImages: boolean; maxImgDim?: number; imageQuality?: number }
+  ): Promise<{ bytes: Uint8Array; isEncrypted: boolean }> {
+    const loadedDoc = await PDFDocument.load(originalBuffer.slice(), { ignoreEncryption: true })
+    if (loadedDoc.isEncrypted) {
+      return { bytes: originalBuffer, isEncrypted: true }
+    }
+
+    // Rebuild via copyPages to strip bloated StructTreeRoot, PieceInfo, Metadata, Thumbnails, and orphan objects
+    let workDoc: PDFDocument = loadedDoc
+    try {
+      const cleanDoc = await PDFDocument.create()
+      const copied = await cleanDoc.copyPages(loadedDoc, loadedDoc.getPageIndices())
+      copied.forEach(p => cleanDoc.addPage(p))
+      workDoc = cleanDoc
+    } catch {
+      workDoc = loadedDoc
+    }
+
+    // Deduplicate repeated streams (e.g. merged fonts, Form XObjects, CMaps, ICC profiles)
+    await deduplicatePdfStreams(workDoc)
+
+    let processed = 0
+    for (const [ref, obj] of workDoc.context.enumerateIndirectObjects()) {
+      if (obj instanceof PDFRawStream) {
+        const dict = obj.dict
+        const objType = workDoc.context.lookup(dict.get(PDFName.of('Type')))
+        if (objType === PDFName.of('ObjStm') || objType === PDFName.of('XRef')) continue
+
+        const subtype = workDoc.context.lookup(dict.get(PDFName.of('Subtype')))
+        if (options.recompressImages && subtype === PDFName.of('Image')) {
+          const recompressed = await recompressImageStream(
+            obj,
+            workDoc.context,
+            options.maxImgDim ?? 1200,
+            options.imageQuality ?? 0.62
+          )
+          if (recompressed) {
+            const newDict = dict.clone(workDoc.context)
+            newDict.set(PDFName.of('Filter'), PDFName.of('DCTDecode'))
+            newDict.set(PDFName.of('ColorSpace'), PDFName.of('DeviceRGB'))
+            newDict.set(PDFName.of('BitsPerComponent'), workDoc.context.obj(8))
+            newDict.set(PDFName.of('Width'), workDoc.context.obj(recompressed.width))
+            newDict.set(PDFName.of('Height'), workDoc.context.obj(recompressed.height))
+            newDict.set(PDFName.of('Length'), workDoc.context.obj(recompressed.bytes.byteLength))
+            newDict.delete(PDFName.of('DecodeParms'))
+            newDict.delete(PDFName.of('Decode'))
+            workDoc.context.assign(ref, PDFRawStream.of(newDict, recompressed.bytes))
+          }
+        } else if (!dict.has(PDFName.of('Filter')) && !dict.has(PDFName.of('DecodeParms')) && obj.contents.byteLength > 64) {
+          const deflated = await transformStreamBytes(obj.contents, 'deflate')
+          if (deflated && deflated.byteLength > 0 && deflated.byteLength < obj.contents.byteLength) {
+            const newDict = dict.clone(workDoc.context)
+            newDict.set(PDFName.of('Filter'), PDFName.of('FlateDecode'))
+            newDict.set(PDFName.of('Length'), workDoc.context.obj(deflated.byteLength))
+            workDoc.context.assign(ref, PDFRawStream.of(newDict, deflated))
+          }
+        }
+      }
+      processed++
+      if (processed % 80 === 0) {
+        await new Promise(resolve => setTimeout(resolve, 0))
+      }
+    }
+
+    const compacted = await workDoc.save({ useObjectStreams: true })
+    return {
+      bytes: compacted.byteLength > 0 && compacted.byteLength < originalBuffer.byteLength ? compacted : originalBuffer,
+      isEncrypted: false
+    }
+  }
+
+  // 8. Compress PDF (3-Tier Dynamic Engine: Lossless / Balanced / Extreme)
   async function compressPdf(file: File, tier: 'lossless' | 'balanced' | 'extreme' = 'balanced'): Promise<CompressResult> {
     isProcessing.value = true
     errorMessage.value = null
     progressPercent.value = 10
     statusMessage.value = `Analyzing document structure (${tier} compression)...`
 
-    const originalSize = file.size
-
     try {
-      const buffer = new Uint8Array(await file.arrayBuffer())
+      const originalBuffer = new Uint8Array(await file.arrayBuffer())
+      const originalSize = originalBuffer.byteLength
+
+      if (originalSize === 0) {
+        throw new Error('The selected PDF file is empty (0 bytes).')
+      }
 
       if (tier === 'lossless') {
-        // Mode 1: Smart Vector Mode - Object Stream & Dictionary Compaction (Keeps vector text 100% crisp)
-        statusMessage.value = 'Compacting indirect object streams and metadata...'
-        const srcDoc = await PDFDocument.load(buffer, { ignoreEncryption: true })
-        progressPercent.value = 60
-        const compressedBytes = await srcDoc.save({ useObjectStreams: true })
+        // Mode 1: Smart Vector Mode - Structural Rebuild + Deduplication + FlateDecode + Object Streams
+        statusMessage.value = 'Deduplicating fonts, stripping bloat, and compacting streams...'
+        progressPercent.value = 40
+        await new Promise(resolve => setTimeout(resolve, 0))
+        const { bytes: finalBytes, isEncrypted } = await compactPdfSmart(originalBuffer, { recompressImages: false })
+        if (isEncrypted) {
+          throw new Error('This PDF is encrypted/protected and cannot be compacted in Smart Vector mode. Please use Balanced or Maximum Upload mode.')
+        }
         progressPercent.value = 100
 
-        const finalBytes = compressedBytes.length < originalSize ? compressedBytes : buffer
-        const compressedSize = finalBytes.length
+        const compressedSize = finalBytes.byteLength
         const ratioPercent = Math.max(0, Math.round(((originalSize - compressedSize) / originalSize) * 100))
         const savingsFormatted = formatBytes(Math.max(0, originalSize - compressedSize))
 
@@ -522,58 +1009,251 @@ export function usePdfEngine() {
         }
       }
 
-      // Mode 2 & 3: Balanced or Extreme Quantization
-      const targetScale = tier === 'balanced' ? 1.5 : 1.0
-      const quality = tier === 'balanced' ? 0.72 : 0.52
+      // Mode 2 & 3: Balanced or Extreme Dynamic Hybrid Optimization
+      const maxImgDim = tier === 'balanced' ? 1200 : 800
+      const imageQuality = tier === 'balanced' ? 0.62 : 0.38
+      const targetScale = tier === 'balanced' ? 1.25 : 0.9
+      const rasterQuality = tier === 'balanced' ? 0.60 : 0.35
+      const satisfactoryRatio = tier === 'balanced' ? 0.35 : 0.55
 
-      statusMessage.value = 'Parsing document pages for image optimization...'
-      const proxy = await getDocumentProxy(buffer)
+      // Phase 1: Deduplicate merged fonts/XObjects, strip bloat, Flate-compress, and recompress embedded images
+      statusMessage.value = 'Deduplicating resources and optimizing streams...'
+      progressPercent.value = 18
+      await new Promise(resolve => setTimeout(resolve, 0))
+
+      let bestBytes: Uint8Array = originalBuffer
+      let isEncryptedSource = false
+      try {
+        const phase1 = await compactPdfSmart(originalBuffer, {
+          recompressImages: true,
+          maxImgDim,
+          imageQuality
+        })
+        isEncryptedSource = phase1.isEncrypted
+        if (!phase1.isEncrypted && phase1.bytes.byteLength > 0 && phase1.bytes.byteLength < bestBytes.byteLength) {
+          bestBytes = phase1.bytes
+        }
+      } catch {
+        // Fall through to Phase 2 PDF.js hybrid pass if pdf-lib fails to parse exotic structures
+      }
+
+      const phase1Ratio = (originalSize - bestBytes.byteLength) / originalSize
+      if (!isEncryptedSource && phase1Ratio >= satisfactoryRatio) {
+        progressPercent.value = 100
+        const compressedSize = bestBytes.byteLength
+        return {
+          bytes: bestBytes,
+          originalSize,
+          compressedSize,
+          ratioPercent: Math.max(0, Math.round(((originalSize - compressedSize) / originalSize) * 100)),
+          savingsFormatted: formatBytes(Math.max(0, originalSize - compressedSize))
+        }
+      }
+
+      // Phase 2: Dynamic Cost-Based Hybrid Pass (handles images, heavy vector paths, and font-heavy docs)
+      statusMessage.value = 'Probing page weights and compression yield...'
+      progressPercent.value = 25
+      const proxy = await getDocumentProxy(bestBytes.slice())
       const totalPages = proxy.numPages
-      const newDoc = await PDFDocument.create()
+      if (totalPages === 0) {
+        throw new Error('PDF contains 0 pages.')
+      }
 
-      for (let p = 1; p <= totalPages; p++) {
-        statusMessage.value = `Compressing page ${p} of ${totalPages}...`
-        const page = await proxy.getPage(p)
-        const viewport = page.getViewport({ scale: targetScale })
+      const { OPS } = await getResolvedPDFJS()
+      const srcDoc = !isEncryptedSource
+        ? await PDFDocument.load(bestBytes.slice(), { ignoreEncryption: true }).catch(() => null)
+        : null
+      const srcPages = srcDoc ? srcDoc.getPages() : []
+      const avgPageBudget = bestBytes.byteLength / totalPages
+
+      async function renderPageToJpeg(page: any, scaleToUse: number, jpegQ: number) {
+        const defaultViewport = page.getViewport({ scale: 1.0 })
+        const safeScale = computeSafeRenderScale(defaultViewport.width, defaultViewport.height, scaleToUse)
+        const viewport = page.getViewport({ scale: safeScale })
 
         const canvas = document.createElement('canvas')
         canvas.width = Math.max(1, Math.floor(viewport.width))
         canvas.height = Math.max(1, Math.floor(viewport.height))
         const ctx = canvas.getContext('2d')
-
-        if (ctx) {
+        if (!ctx) {
+          throw new Error('Failed to allocate 2D canvas context during compression.')
+        }
+        try {
           ctx.fillStyle = '#ffffff'
           ctx.fillRect(0, 0, canvas.width, canvas.height)
-          await (page as any).render({ canvas, canvasContext: ctx, viewport }).promise
-
-          const imgBytes = await canvasToArrayBuffer(canvas, 'image/jpeg', quality)
-          const embedded = await newDoc.embedJpg(imgBytes)
-
-          // Original page dimensions
-          const defaultViewport = page.getViewport({ scale: 1.0 })
-          const newPage = newDoc.addPage([defaultViewport.width, defaultViewport.height])
-          newPage.drawImage(embedded, {
-            x: 0,
-            y: 0,
-            width: defaultViewport.width,
-            height: defaultViewport.height
-          })
+          await page.render({ canvas, canvasContext: ctx, viewport }).promise
+          const imgBytes = await canvasToArrayBuffer(canvas, 'image/jpeg', jpegQ)
+          if (!imgBytes || imgBytes.byteLength === 0) {
+            throw new Error('Failed to encode compressed page image.')
+          }
+          return {
+            width: Math.max(1, defaultViewport.width),
+            height: Math.max(1, defaultViewport.height),
+            imgBytes
+          }
+        } finally {
+          canvas.width = 0
+          canvas.height = 0
         }
-
-        progressPercent.value = Math.round(15 + (p / totalPages) * 75)
       }
 
-      statusMessage.value = 'Finalizing compressed document package...'
-      const compressedBytes = await newDoc.save({ useObjectStreams: true })
-      progressPercent.value = 100
+      // Dynamic Probe: check up to 5 sample pages to measure whether full-document rasterization
+      // actually beats bestBytes (e.g. when embedded fonts or dense vector paths dominate size)
+      const sampleCount = Math.min(5, totalPages)
+      const sampleIndices = new Set<number>()
+      for (let i = 0; i < sampleCount; i++) {
+        sampleIndices.add(Math.min(totalPages, Math.max(1, Math.round(1 + (i * (totalPages - 1)) / Math.max(1, sampleCount - 1)))))
+      }
 
-      const finalBytes = compressedBytes.length < originalSize ? compressedBytes : buffer
-      const compressedSize = finalBytes.length
+      let probeTotalBytes = 0
+      const probeCache = new Map<number, { width: number; height: number; imgBytes: ArrayBuffer }>()
+      for (const samplePageNum of sampleIndices) {
+        const sp = await proxy.getPage(samplePageNum)
+        try {
+          const rendered = await renderPageToJpeg(sp, targetScale, rasterQuality)
+          probeTotalBytes += rendered.imgBytes.byteLength
+          probeCache.set(samplePageNum, rendered)
+        } finally {
+          ;(sp as any).cleanup?.()
+        }
+      }
+      const probeAvgBytes = probeTotalBytes / Math.max(1, sampleIndices.size)
+      // If full rasterization itself clearly beats average per-page budget (e.g. heavy fonts/paths), enable full-page mode
+      const forceFullRasterization = probeAvgBytes < avgPageBudget * 0.88
+
+      const vectorPageIndices: number[] = []
+      const pagePlan: Array<
+        | { kind: 'vector'; pageIndex: number }
+        | { kind: 'raster'; width: number; height: number; imgBytes: ArrayBuffer }
+      > = []
+      let accumulatedRasterBytes = 0
+      let rasterizedPagesCount = 0
+      let abortedEarlyAsLarger = false
+
+      try {
+        for (let p = 1; p <= totalPages; p++) {
+          statusMessage.value = `Optimizing page ${p} of ${totalPages}...`
+
+          let shouldRasterize = forceFullRasterization
+          let pageVectorSize = 0
+          if (!shouldRasterize && srcPages[p - 1] && srcDoc) {
+            pageVectorSize = getPageVectorBytes(srcPages[p - 1]!.node, srcDoc.context)
+            if (pageVectorSize > 24_000) {
+              shouldRasterize = true
+            }
+          }
+
+          let page: any = null
+          if (!shouldRasterize) {
+            page = await proxy.getPage(p)
+            try {
+              const opList = await page.getOperatorList()
+              shouldRasterize = opList.fnArray.some(
+                (fn: number) => fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject
+              )
+            } catch {
+              shouldRasterize = false
+            }
+          }
+
+          if (!shouldRasterize && srcDoc) {
+            vectorPageIndices.push(p - 1)
+            pagePlan.push({ kind: 'vector', pageIndex: p - 1 })
+            page?.cleanup?.()
+            progressPercent.value = Math.round(25 + (p / totalPages) * 60)
+            continue
+          }
+
+          const cached = probeCache.get(p)
+          let rendered: { width: number; height: number; imgBytes: ArrayBuffer }
+          if (cached) {
+            rendered = cached
+            probeCache.delete(p)
+            page?.cleanup?.()
+          } else {
+            if (!page) page = await proxy.getPage(p)
+            try {
+              rendered = await renderPageToJpeg(page, targetScale, rasterQuality)
+            } finally {
+              page?.cleanup?.()
+            }
+          }
+
+          // For heavy vector pages (without forced full-doc rasterization), only keep raster if it actually beats the vector stream size
+          if (!forceFullRasterization && pageVectorSize > 0 && rendered.imgBytes.byteLength >= pageVectorSize && srcDoc) {
+            vectorPageIndices.push(p - 1)
+            pagePlan.push({ kind: 'vector', pageIndex: p - 1 })
+            progressPercent.value = Math.round(25 + (p / totalPages) * 60)
+            continue
+          }
+
+          rasterizedPagesCount++
+          accumulatedRasterBytes += rendered.imgBytes.byteLength
+
+          // Strict lower bound: if rasterized image bytes already exceed bestBytes, abort early
+          if (accumulatedRasterBytes >= bestBytes.byteLength) {
+            abortedEarlyAsLarger = true
+            break
+          }
+
+          pagePlan.push({
+            kind: 'raster',
+            width: rendered.width,
+            height: rendered.height,
+            imgBytes: rendered.imgBytes
+          })
+
+          progressPercent.value = Math.round(25 + (p / totalPages) * 60)
+        }
+      } finally {
+        probeCache.clear()
+        await (proxy as any).cleanup?.()
+        await (proxy as any).destroy?.()
+      }
+
+      if (!abortedEarlyAsLarger && rasterizedPagesCount > 0 && pagePlan.length === totalPages) {
+        progressPercent.value = 90
+        statusMessage.value = 'Assembling optimized document...'
+        await new Promise(resolve => setTimeout(resolve, 0))
+
+        const newDoc = await PDFDocument.create()
+        const copiedVectorPages = vectorPageIndices.length > 0 && srcDoc
+          ? await newDoc.copyPages(srcDoc, vectorPageIndices)
+          : []
+        let vectorCursor = 0
+
+        for (const item of pagePlan) {
+          if (item.kind === 'vector') {
+            newDoc.addPage(copiedVectorPages[vectorCursor++]!)
+          } else {
+            const embedded = await newDoc.embedJpg(item.imgBytes)
+            const newPage = newDoc.addPage([item.width, item.height])
+            newPage.drawImage(embedded, {
+              x: 0,
+              y: 0,
+              width: item.width,
+              height: item.height
+            })
+          }
+        }
+
+        progressPercent.value = 95
+        statusMessage.value = 'Finalizing compressed document package...'
+        await new Promise(resolve => setTimeout(resolve, 0))
+        const phase2Bytes = await newDoc.save({ useObjectStreams: true })
+
+        if (phase2Bytes.byteLength > 0 && phase2Bytes.byteLength < bestBytes.byteLength) {
+          bestBytes = phase2Bytes
+        }
+      }
+
+      progressPercent.value = 100
+      const compressedSize = bestBytes.byteLength
       const ratioPercent = Math.max(0, Math.round(((originalSize - compressedSize) / originalSize) * 100))
       const savingsFormatted = formatBytes(Math.max(0, originalSize - compressedSize))
 
       return {
-        bytes: finalBytes,
+        bytes: bestBytes,
         originalSize,
         compressedSize,
         ratioPercent,
@@ -597,12 +1277,12 @@ export function usePdfEngine() {
 
     const baseName = file.name.replace(/\.[^/.]+$/, '')
     const format = options.format || 'png'
-    const scale = options.dpiScale || 2 // default 150 DPI
+    const requestedScale = options.dpiScale || 2 // default 150 DPI
     const ext = format === 'jpeg' ? 'jpg' : format
 
     try {
       const buffer = new Uint8Array(await file.arrayBuffer())
-      const proxy = await getDocumentProxy(buffer)
+      const proxy = await getDocumentProxy(buffer.slice())
       const totalPages = proxy.numPages
 
       const targetPages: number[] = options.selectedPages && options.selectedPages.length > 0
@@ -611,37 +1291,52 @@ export function usePdfEngine() {
 
       const outputImages: PageImageOutput[] = []
 
-      for (let i = 0; i < targetPages.length; i++) {
-        const pageNum = targetPages[i]!
-        statusMessage.value = `Rendering page ${pageNum} (${i + 1}/${targetPages.length}) at ${scale * 75} DPI...`
+      try {
+        for (let i = 0; i < targetPages.length; i++) {
+          const pageNum = targetPages[i]!
+          statusMessage.value = `Rendering page ${pageNum} (${i + 1}/${targetPages.length}) at ${requestedScale * 75} DPI...`
 
-        const page = await proxy.getPage(pageNum)
-        const viewport = page.getViewport({ scale })
+          const page = await proxy.getPage(pageNum)
+          const baseViewport = page.getViewport({ scale: 1.0 })
+          const scale = computeSafeRenderScale(baseViewport.width, baseViewport.height, requestedScale)
+          const viewport = page.getViewport({ scale })
 
-        const canvas = document.createElement('canvas')
-        canvas.width = Math.max(1, Math.floor(viewport.width))
-        canvas.height = Math.max(1, Math.floor(viewport.height))
-        const ctx = canvas.getContext('2d')
+          const canvas = document.createElement('canvas')
+          canvas.width = Math.max(1, Math.floor(viewport.width))
+          canvas.height = Math.max(1, Math.floor(viewport.height))
+          const ctx = canvas.getContext('2d')
 
-        if (ctx) {
-          ctx.fillStyle = '#ffffff'
-          ctx.fillRect(0, 0, canvas.width, canvas.height)
-          await (page as any).render({ canvas, canvasContext: ctx, viewport }).promise
+          if (!ctx) {
+            throw new Error(`Failed to allocate 2D canvas context on page ${pageNum}.`)
+          }
 
-          const mimeType = format === 'png' ? 'image/png' : format === 'webp' ? 'image/webp' : 'image/jpeg'
-          const blob = await canvasToBlob(canvas, mimeType, 0.92)
-          const dataUrl = canvas.toDataURL(mimeType, 0.92)
+          try {
+            ctx.fillStyle = '#ffffff'
+            ctx.fillRect(0, 0, canvas.width, canvas.height)
+            await (page as any).render({ canvas, canvasContext: ctx, viewport }).promise
 
-          outputImages.push({
-            pageNumber: pageNum,
-            filename: `${baseName}_page_${String(pageNum).padStart(2, '0')}.${ext}`,
-            dataUrl,
-            blob,
-            sizeFormatted: formatBytes(blob.size)
-          })
+            const mimeType = format === 'png' ? 'image/png' : format === 'webp' ? 'image/webp' : 'image/jpeg'
+            const blob = await canvasToBlob(canvas, mimeType, 0.92)
+            const dataUrl = canvas.toDataURL(mimeType, 0.92)
+
+            outputImages.push({
+              pageNumber: pageNum,
+              filename: `${baseName}_page_${String(pageNum).padStart(2, '0')}.${ext}`,
+              dataUrl,
+              blob,
+              sizeFormatted: formatBytes(blob.size)
+            })
+          } finally {
+            canvas.width = 0
+            canvas.height = 0
+            ;(page as any).cleanup?.()
+          }
+
+          progressPercent.value = Math.round(((i + 1) / targetPages.length) * 85)
         }
-
-        progressPercent.value = Math.round(((i + 1) / targetPages.length) * 85)
+      } finally {
+        await (proxy as any).cleanup?.()
+        await (proxy as any).destroy?.()
       }
 
       // If more than 1 image, bundle into a ZIP archive
@@ -954,7 +1649,7 @@ export function usePdfEngine() {
 
     try {
       const buffer = new Uint8Array(await file.arrayBuffer())
-      const textExtract = await extractTextItems(buffer)
+      const textExtract = await extractTextItems(buffer.slice())
       const totalPages = textExtract.totalPages
 
       const workbook = new ExcelJS.Workbook()
@@ -1069,7 +1764,7 @@ export function usePdfEngine() {
         const csvContent = allRowsCombined
           .map(row => row.map(cell => {
             const str = String(cell ?? '')
-            return str.includes(',') || str.includes('"') || str.includes('\n')
+            return str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')
               ? `"${str.replace(/"/g, '""')}"`
               : str
           }).join(','))
@@ -1118,7 +1813,7 @@ export function usePdfEngine() {
 
     try {
       const buffer = new Uint8Array(await file.arrayBuffer())
-      const textExtract = await extractTextItems(buffer)
+      const textExtract = await extractTextItems(buffer.slice())
       const totalPages = textExtract.totalPages
 
       const docElements: (Paragraph | Table)[] = []
@@ -1131,7 +1826,7 @@ export function usePdfEngine() {
         const rawItems = (textExtract.items[p] || []).filter(it => it.str && it.str.trim())
         if (rawItems.length === 0) continue
 
-        if (p > 0 && options?.preservePageBreaks !== false) {
+        if (docElements.length > 0 && options?.preservePageBreaks !== false) {
           docElements.push(new Paragraph({
             children: [new PageBreak()]
           }))
@@ -1238,19 +1933,25 @@ export function usePdfEngine() {
 
   // 12. Inspect PDF Total Pages and Metadata via unpdf
   async function inspectPdf(file: File): Promise<{ numPages: number; isEncrypted: boolean }> {
+    let doc: any = null
     try {
       const buffer = new Uint8Array(await file.arrayBuffer())
-      const doc = await getDocumentProxy(buffer)
+      if (buffer.byteLength === 0) {
+        return { numPages: 0, isEncrypted: false }
+      }
+      doc = await getDocumentProxy(buffer.slice())
       return {
         numPages: doc.numPages,
         isEncrypted: false
       }
     } catch (err: any) {
-      const isEncrypted = err?.name === 'PasswordException' || String(err?.message || '').includes('password')
+      const isEncrypted = err?.name === 'PasswordException' || String(err?.message || '').toLowerCase().includes('password')
       return {
         numPages: 0,
         isEncrypted
       }
+    } finally {
+      await doc?.destroy?.()
     }
   }
 
@@ -1260,14 +1961,15 @@ export function usePdfEngine() {
       return ''
     }
 
+    let doc: any = null
     try {
       const buffer = fileOrBuffer instanceof File
         ? new Uint8Array(await fileOrBuffer.arrayBuffer())
         : fileOrBuffer
 
-      // Primary: unpdf built-in isomorphic renderPageAsImage
+      // Primary: unpdf built-in isomorphic renderPageAsImage (pass .slice() so buffer isn't detached)
       try {
-        const result = await renderPageAsImage(buffer, pageNumber, {
+        const result = await renderPageAsImage(buffer.slice(), pageNumber, {
           scale,
           toDataURL: true
         }) as unknown as string
@@ -1280,32 +1982,42 @@ export function usePdfEngine() {
 
       // Secondary fallback: Direct browser HTML5 canvas with canvas + canvasContext
       if (typeof document !== 'undefined') {
-        const doc = await getDocumentProxy(buffer)
+        doc = await getDocumentProxy(buffer.slice())
         const pageIndex = Math.min(Math.max(1, pageNumber), doc.numPages)
         const page = await doc.getPage(pageIndex)
 
-        const viewport = page.getViewport({ scale })
+        const baseViewport = page.getViewport({ scale: 1.0 })
+        const safeScale = computeSafeRenderScale(baseViewport.width, baseViewport.height, scale)
+        const viewport = page.getViewport({ scale: safeScale })
         const canvas = document.createElement('canvas')
         canvas.width = Math.max(1, Math.floor(viewport.width))
         canvas.height = Math.max(1, Math.floor(viewport.height))
 
         const ctx = canvas.getContext('2d')
-        if (ctx) {
-          ctx.fillStyle = '#ffffff'
-          ctx.fillRect(0, 0, canvas.width, canvas.height)
+        try {
+          if (ctx) {
+            ctx.fillStyle = '#ffffff'
+            ctx.fillRect(0, 0, canvas.width, canvas.height)
 
-          const renderContext: any = {
-            canvas,
-            canvasContext: ctx,
-            viewport
+            const renderContext: any = {
+              canvas,
+              canvasContext: ctx,
+              viewport
+            }
+
+            await (page as any).render(renderContext).promise
+            return canvas.toDataURL('image/jpeg', 0.85)
           }
-
-          await (page as any).render(renderContext).promise
-          return canvas.toDataURL('image/jpeg', 0.85)
+        } finally {
+          canvas.width = 0
+          canvas.height = 0
+          ;(page as any).cleanup?.()
         }
       }
     } catch (err) {
       console.warn('Thumbnail canvas render fallback failed:', err)
+    } finally {
+      await doc?.destroy?.()
     }
 
     return ''
@@ -1321,27 +2033,36 @@ export function usePdfEngine() {
       return []
     }
 
+    let doc: any = null
     try {
       const buffer = new Uint8Array(await file.arrayBuffer())
-      const doc = await getDocumentProxy(buffer)
+      doc = await getDocumentProxy(buffer.slice())
       const total = Math.min(doc.numPages, maxPages)
       const items: PageThumbnail[] = []
 
       for (let p = 1; p <= total; p++) {
         try {
           const page = await doc.getPage(p)
-          const viewport = page.getViewport({ scale })
+          const baseViewport = page.getViewport({ scale: 1.0 })
+          const safeScale = computeSafeRenderScale(baseViewport.width, baseViewport.height, scale)
+          const viewport = page.getViewport({ scale: safeScale })
           const canvas = document.createElement('canvas')
           canvas.width = Math.max(1, Math.floor(viewport.width))
           canvas.height = Math.max(1, Math.floor(viewport.height))
 
           const ctx = canvas.getContext('2d')
           let dataUrl = ''
-          if (ctx) {
-            ctx.fillStyle = '#ffffff'
-            ctx.fillRect(0, 0, canvas.width, canvas.height)
-            await (page as any).render({ canvas, canvasContext: ctx, viewport }).promise
-            dataUrl = canvas.toDataURL('image/jpeg', 0.8)
+          try {
+            if (ctx) {
+              ctx.fillStyle = '#ffffff'
+              ctx.fillRect(0, 0, canvas.width, canvas.height)
+              await (page as any).render({ canvas, canvasContext: ctx, viewport }).promise
+              dataUrl = canvas.toDataURL('image/jpeg', 0.8)
+            }
+          } finally {
+            canvas.width = 0
+            canvas.height = 0
+            ;(page as any).cleanup?.()
           }
 
           items.push({
@@ -1363,6 +2084,9 @@ export function usePdfEngine() {
     } catch (err) {
       console.warn('Failed to render page thumbnails:', err)
       return []
+    } finally {
+      await doc?.cleanup?.()
+      await doc?.destroy?.()
     }
   }
 
@@ -1374,17 +2098,19 @@ export function usePdfEngine() {
     } else if (typeof data === 'string') {
       blob = new Blob([data], { type: mimeType })
     } else {
-      blob = new Blob([data.buffer as ArrayBuffer], { type: mimeType })
+      // Always slice Uint8Array view so byteOffset/byteLength are respected cleanly
+      blob = new Blob([data.slice()], { type: mimeType })
     }
 
+    const safeFilename = filename.replace(/[/\\?%*:|"<>]/g, '_').trim() || 'document.pdf'
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = filename
+    link.download = safeFilename
     document.body.appendChild(link)
     link.click()
     document.body.removeChild(link)
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    setTimeout(() => URL.revokeObjectURL(url), 30_000)
   }
 
   // Helper: Format byte sizes cleanly
@@ -1424,19 +2150,22 @@ export function usePdfEngine() {
 // Range string parser e.g. "1-3, 5, 8-10" -> array of zero-based indices
 function parsePageRange(rangeStr: string, maxPages: number): number[] {
   const indices = new Set<number>()
-  const parts = rangeStr.split(',').map(s => s.trim())
+  const parts = rangeStr.split(',').map(s => s.trim()).filter(Boolean)
 
   for (const part of parts) {
     if (part.includes('-')) {
-      const [start, end] = part.split('-').map(Number)
-      if (start && end) {
-        for (let p = Math.max(1, start); p <= Math.min(maxPages, end); p++) {
+      const segments = part.split('-').map(s => s.trim())
+      if (segments.length !== 2 || !segments[0] || !segments[1]) continue
+      const start = Number(segments[0])
+      const end = Number(segments[1])
+      if (Number.isInteger(start) && Number.isInteger(end) && start >= 1 && end >= start) {
+        for (let p = start; p <= Math.min(maxPages, end); p++) {
           indices.add(p - 1)
         }
       }
     } else {
       const p = Number(part)
-      if (p >= 1 && p <= maxPages) {
+      if (Number.isInteger(p) && p >= 1 && p <= maxPages) {
         indices.add(p - 1)
       }
     }

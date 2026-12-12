@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { filterAcceptedFiles, isExternalFileDragEvent } from '../../utils/pdf-files'
 
 export interface DocumentFileCard {
   id: string
@@ -12,7 +13,7 @@ export interface DocumentFileCard {
   isLoadingThumbnail?: boolean
 }
 
-defineProps<{
+const props = defineProps<{
   files: DocumentFileCard[]
   accept?: string
 }>()
@@ -23,18 +24,102 @@ const emit = defineEmits<{
   (e: 'addFiles', files: File[]): void
 }>()
 
+const gridRootEl = ref<HTMLElement | null>(null)
+const addTileEl = ref<HTMLElement | null>(null)
 const draggedIndex = ref<number | null>(null)
 const dragOverIndex = ref<number | null>(null)
+const isExternalFileDragging = ref(false)
+const isAddTileDragging = ref(false)
+const rejectionNotice = ref<string | null>(null)
+
+function emitValidatedFiles(rawFiles: File[]) {
+  rejectionNotice.value = null
+  const acceptPattern = props.accept || '.pdf,application/pdf'
+  const { accepted, rejected } = filterAcceptedFiles(rawFiles, acceptPattern)
+
+  if (rejected.length > 0 && accepted.length === 0) {
+    rejectionNotice.value = `Unsupported file format (${rejected.map(f => f.name).slice(0, 2).join(', ')}).`
+    return
+  }
+
+  if (rejected.length > 0) {
+    rejectionNotice.value = `Skipped ${rejected.length} unsupported file(s).`
+  }
+
+  if (accepted.length > 0) {
+    emit('addFiles', accepted)
+  }
+}
 
 function handleFileInput(e: Event) {
   const target = e.target as HTMLInputElement
   if (!target.files?.length) return
-  emit('addFiles', Array.from(target.files))
+  emitValidatedFiles(Array.from(target.files))
   target.value = ''
+}
+
+function onContainerDragEnter(e: DragEvent) {
+  if (draggedIndex.value !== null || !isExternalFileDragEvent(e)) return
+  e.preventDefault()
+  isExternalFileDragging.value = true
+}
+
+function onContainerDragOver(e: DragEvent) {
+  if (draggedIndex.value !== null || !isExternalFileDragEvent(e)) return
+  e.preventDefault()
+  if (e.dataTransfer) {
+    e.dataTransfer.dropEffect = 'copy'
+  }
+  isExternalFileDragging.value = true
+}
+
+function onContainerDragLeave(e: DragEvent) {
+  if (draggedIndex.value !== null) return
+  if (gridRootEl.value && e.relatedTarget instanceof Node && gridRootEl.value.contains(e.relatedTarget)) {
+    return
+  }
+  isExternalFileDragging.value = false
+  isAddTileDragging.value = false
+}
+
+function handleExternalDrop(e: DragEvent) {
+  if (draggedIndex.value !== null) return
+  e.preventDefault()
+  e.stopPropagation()
+  isExternalFileDragging.value = false
+  isAddTileDragging.value = false
+
+  if (!e.dataTransfer?.files?.length) return
+  emitValidatedFiles(Array.from(e.dataTransfer.files))
+}
+
+function onAddTileDragEnter(e: DragEvent) {
+  if (draggedIndex.value !== null || !isExternalFileDragEvent(e)) return
+  e.preventDefault()
+  isAddTileDragging.value = true
+  isExternalFileDragging.value = true
+}
+
+function onAddTileDragOver(e: DragEvent) {
+  if (draggedIndex.value !== null || !isExternalFileDragEvent(e)) return
+  e.preventDefault()
+  if (e.dataTransfer) {
+    e.dataTransfer.dropEffect = 'copy'
+  }
+  isAddTileDragging.value = true
+}
+
+function onAddTileDragLeave(e: DragEvent) {
+  if (addTileEl.value && e.relatedTarget instanceof Node && addTileEl.value.contains(e.relatedTarget)) {
+    return
+  }
+  isAddTileDragging.value = false
 }
 
 function onDragStart(e: DragEvent, index: number) {
   draggedIndex.value = index
+  isExternalFileDragging.value = false
+  isAddTileDragging.value = false
   if (e.dataTransfer) {
     e.dataTransfer.effectAllowed = 'move'
     e.dataTransfer.setData('text/plain', String(index))
@@ -43,15 +128,26 @@ function onDragStart(e: DragEvent, index: number) {
 
 function onDragOver(e: DragEvent, index: number) {
   e.preventDefault()
+  if (draggedIndex.value === null) {
+    if (isExternalFileDragEvent(e) && e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy'
+      isExternalFileDragging.value = true
+    }
+    return
+  }
   if (e.dataTransfer) {
     e.dataTransfer.dropEffect = 'move'
   }
-  if (draggedIndex.value !== null && draggedIndex.value !== index) {
+  if (draggedIndex.value !== index) {
     dragOverIndex.value = index
   }
 }
 
 function onDragLeave(e: DragEvent, index: number) {
+  const currentTarget = e.currentTarget as HTMLElement | null
+  if (currentTarget && e.relatedTarget instanceof Node && currentTarget.contains(e.relatedTarget)) {
+    return
+  }
   if (dragOverIndex.value === index) {
     dragOverIndex.value = null
   }
@@ -60,10 +156,15 @@ function onDragLeave(e: DragEvent, index: number) {
 function onDrop(e: DragEvent, toIndex: number) {
   e.preventDefault()
   const fromIndex = draggedIndex.value
+  if (fromIndex === null) {
+    handleExternalDrop(e)
+    return
+  }
+  e.stopPropagation()
   draggedIndex.value = null
   dragOverIndex.value = null
 
-  if (fromIndex !== null && fromIndex !== toIndex) {
+  if (fromIndex !== toIndex) {
     emit('moveFile', fromIndex, toIndex)
   }
 }
@@ -71,11 +172,50 @@ function onDrop(e: DragEvent, toIndex: number) {
 function onDragEnd() {
   draggedIndex.value = null
   dragOverIndex.value = null
+  isExternalFileDragging.value = false
+  isAddTileDragging.value = false
 }
 </script>
 
 <template>
-  <div class="space-y-4">
+  <div
+    ref="gridRootEl"
+    class="relative space-y-4 rounded-xl transition-all"
+    :class="isExternalFileDragging ? 'ring-2 ring-dashed ring-primary bg-primary/5 p-3 -m-3' : ''"
+    @dragenter="onContainerDragEnter"
+    @dragover="onContainerDragOver"
+    @dragleave="onContainerDragLeave"
+    @drop="handleExternalDrop"
+  >
+    <!-- External File Drop Banner -->
+    <div
+      v-if="isExternalFileDragging"
+      class="flex items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-primary/10 px-4 py-3 text-xs font-bold text-primary pointer-events-none"
+    >
+      <UIcon
+        name="i-lucide-file-plus-2"
+        class="w-4 h-4"
+      />
+      <span>Release to add more files to this workbench</span>
+    </div>
+
+    <div
+      v-if="rejectionNotice"
+      class="text-xs font-medium text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2 flex items-center justify-between gap-2"
+    >
+      <span>{{ rejectionNotice }}</span>
+      <button
+        type="button"
+        class="text-rose-500 hover:text-rose-700 cursor-pointer"
+        @click="rejectionNotice = null"
+      >
+        <UIcon
+          name="i-lucide-x"
+          class="w-3.5 h-3.5"
+        />
+      </button>
+    </div>
+
     <div class="flex items-center justify-between">
       <div class="flex items-center gap-2">
         <h3 class="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
@@ -86,7 +226,7 @@ function onDragEnd() {
           Selected Documents ({{ files.length }})
         </h3>
         <span class="text-xs text-slate-400">
-          • Drag & drop cards to reorder files for merging
+          • Drag cards to reorder, or drop more files anywhere here
         </span>
       </div>
 
@@ -261,7 +401,19 @@ function onDragEnd() {
       </div>
 
       <!-- Add Document Quick Tile -->
-      <label class="border-2 border-dashed border-slate-200 dark:border-slate-800 hover:border-primary/60 rounded-2xl p-6 flex flex-col items-center justify-center gap-2 cursor-pointer transition-all bg-slate-50/50 dark:bg-slate-900/40 hover:bg-white dark:hover:bg-slate-900 min-h-[220px] text-center group">
+      <label
+        ref="addTileEl"
+        class="border-2 border-dashed rounded-2xl p-6 flex flex-col items-center justify-center gap-2 cursor-pointer transition-all min-h-[220px] text-center group"
+        :class="
+          isAddTileDragging
+            ? 'border-primary bg-primary/10 scale-[1.01] shadow-md'
+            : 'border-slate-200 dark:border-slate-800 hover:border-primary/60 bg-slate-50/50 dark:bg-slate-900/40 hover:bg-white dark:hover:bg-slate-900'
+        "
+        @dragenter="onAddTileDragEnter"
+        @dragover="onAddTileDragOver"
+        @dragleave="onAddTileDragLeave"
+        @drop="handleExternalDrop"
+      >
         <input
           type="file"
           class="hidden"
@@ -269,17 +421,24 @@ function onDragEnd() {
           :accept="accept || '.pdf,application/pdf'"
           @change="handleFileInput"
         >
-        <div class="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 group-hover:bg-primary/10 text-slate-400 group-hover:text-primary flex items-center justify-center transition-colors">
+        <div
+          class="w-10 h-10 rounded-xl flex items-center justify-center transition-colors"
+          :class="
+            isAddTileDragging
+              ? 'bg-primary text-white'
+              : 'bg-slate-100 dark:bg-slate-800 group-hover:bg-primary/10 text-slate-400 group-hover:text-primary'
+          "
+        >
           <UIcon
             name="i-lucide-plus"
             class="w-5 h-5"
           />
         </div>
         <span class="text-xs font-bold text-slate-700 dark:text-slate-300 group-hover:text-primary">
-          Add Document
+          {{ isAddTileDragging ? 'Drop to add files' : 'Add Document' }}
         </span>
         <span class="text-[10px] text-slate-400">
-          Upload more files
+          Drag & drop or click to upload more
         </span>
       </label>
     </div>

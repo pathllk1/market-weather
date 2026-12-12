@@ -28,6 +28,8 @@ const currentStep = ref<1 | 2 | 3 | 4>(1)
 
 // Step 1: Upload State
 const selectedFile = ref<File | null>(null)
+const isDraggingFile = ref(false)
+const casDropZoneEl = ref<HTMLElement | null>(null)
 const pdfPassword = ref('')
 const showPassword = ref(false)
 const isParsing = ref(false)
@@ -78,13 +80,30 @@ function onFileChange(e: Event) {
     selectedFile.value = target.files[0]!
     parseError.value = ''
   }
+  target.value = ''
+}
+
+function onDragOverFile(e: DragEvent) {
+  e.preventDefault()
+  if (e.dataTransfer) {
+    e.dataTransfer.dropEffect = 'copy'
+  }
+  isDraggingFile.value = true
+}
+
+function onDragLeaveFile(e: DragEvent) {
+  if (casDropZoneEl.value && e.relatedTarget instanceof Node && casDropZoneEl.value.contains(e.relatedTarget)) {
+    return
+  }
+  isDraggingFile.value = false
 }
 
 function onDropFile(e: DragEvent) {
   e.preventDefault()
+  isDraggingFile.value = false
   if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
     const file = e.dataTransfer.files[0]!
-    if (file.type === 'application/pdf' || file.name.endsWith('.pdf')) {
+    if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
       selectedFile.value = file
       parseError.value = ''
     } else {
@@ -350,11 +369,16 @@ function fmtCur(val: number) {
         <!-- STEP 1: UPLOAD & PASSWORD -->
     <div v-if="currentStep === 1" class="space-y-6">
       <div
+        ref="casDropZoneEl"
         class="border-2 border-dashed rounded-2xl p-8 text-center transition-all cursor-pointer"
-        :class="selectedFile
-          ? 'border-primary/50 bg-primary/5 dark:bg-primary/10'
-          : 'border-neutral-300 dark:border-neutral-700 hover:border-primary/50 hover:bg-neutral-50 dark:hover:bg-neutral-800/50'"
-        @dragover.prevent
+        :class="isDraggingFile
+          ? 'border-primary bg-primary/10 scale-[1.01]'
+          : (selectedFile
+            ? 'border-primary/50 bg-primary/5 dark:bg-primary/10'
+            : 'border-neutral-300 dark:border-neutral-700 hover:border-primary/50 hover:bg-neutral-50 dark:hover:bg-neutral-800/50')"
+        @dragenter.prevent="onDragOverFile"
+        @dragover.prevent="onDragOverFile"
+        @dragleave.prevent="onDragLeaveFile"
         @drop="onDropFile"
         @click="($refs.fileInput as HTMLInputElement)?.click()"
       >

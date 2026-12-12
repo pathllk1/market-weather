@@ -33,28 +33,35 @@ function onDragStart(e: DragEvent, index: number) {
 }
 
 function onDragOver(e: DragEvent, index: number) {
+  if (draggedIndex.value === null) return
   e.preventDefault()
   if (e.dataTransfer) {
     e.dataTransfer.dropEffect = 'move'
   }
-  if (draggedIndex.value !== null && draggedIndex.value !== index) {
+  if (draggedIndex.value !== index) {
     dragOverIndex.value = index
   }
 }
 
 function onDragLeave(e: DragEvent, index: number) {
+  const currentTarget = e.currentTarget as HTMLElement | null
+  if (currentTarget && e.relatedTarget instanceof Node && currentTarget.contains(e.relatedTarget)) {
+    return
+  }
   if (dragOverIndex.value === index) {
     dragOverIndex.value = null
   }
 }
 
 function onDrop(e: DragEvent, toIndex: number) {
-  e.preventDefault()
   const fromIndex = draggedIndex.value
+  if (fromIndex === null) return
+  e.preventDefault()
+  e.stopPropagation()
   draggedIndex.value = null
   dragOverIndex.value = null
 
-  if (fromIndex !== null && fromIndex !== toIndex) {
+  if (fromIndex !== toIndex) {
     emit('movePage', fromIndex, toIndex)
   }
 }

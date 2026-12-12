@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import {
   usePdfEngine,
   type PageThumbnail,
@@ -12,6 +12,7 @@ import PdfDropZone from '../../components/pdf/PdfDropZone.vue'
 import PdfPageGrid from '../../components/pdf/PdfPageGrid.vue'
 import PdfFileCardGrid, { type DocumentFileCard } from '../../components/pdf/PdfFileCardGrid.vue'
 import PdfActionDock from '../../components/pdf/PdfActionDock.vue'
+import { filterAcceptedFiles, isExternalFileDragEvent, isImageFile } from '../../utils/pdf-files'
 
 const route = useRoute()
 const toolId = computed(() => String(route.params.tool || 'merge').toLowerCase())
@@ -65,7 +66,7 @@ const toolMetadata: Record<string, { title: string, desc: string, icon: string, 
     icon: 'i-lucide-file-image',
     action: 'Convert & Download',
     multiple: true,
-    accept: 'image/png,image/jpeg,image/webp,.png,.jpg,.jpeg'
+    accept: 'image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp'
   },
   'rotate': {
     title: 'Rotate PDF Pages',
@@ -135,12 +136,16 @@ const {
 } = usePdfEngine()
 
 // File & Card State
+const MAX_MULTI_FILES = 50
 const selectedFiles = ref<File[]>([])
 const documentCards = ref<DocumentFileCard[]>([])
 const pages = ref<PageThumbnail[]>([])
 const pageRotations = ref<Map<number, number>>(new Map())
 const totalDocumentPages = ref(0)
 const isLoadingThumbnails = ref(false)
+const isWorkbenchDragging = ref(false)
+const workbenchEl = ref<HTMLElement | null>(null)
+let activeLoadToken = 0
 
 // Tool Specific Form Options
 const splitRange = ref('1-5')
@@ -169,9 +174,30 @@ const excelStats = ref<PdfToExcelResult | null>(null)
 const wordPreservePageBreaks = ref<boolean>(true)
 const wordStats = ref<PdfToWordResult | null>(null)
 
+function revokeCardUrl(url?: string) {
+  if (url && url.startsWith('blob:')) {
+    URL.revokeObjectURL(url)
+  }
+}
+
 async function handleFilesSelected(files: File[]) {
+  if (!files.length) return
+  errorMessage.value = null
+
   if (currentTool.value.multiple) {
-    const newCards: DocumentFileCard[] = files.map((file, idx) => ({
+    const remainingSlots = Math.max(0, MAX_MULTI_FILES - documentCards.value.length)
+    if (remainingSlots === 0) {
+      errorMessage.value = `Maximum of ${MAX_MULTI_FILES} files reached. Remove a file before adding more.`
+      return
+    }
+
+    const acceptedToAdd = files.slice(0, remainingSlots)
+    if (files.length > remainingSlots) {
+      errorMessage.value = `Added ${acceptedToAdd.length} file(s). Reached the ${MAX_MULTI_FILES}-file limit.`
+    }
+
+    const loadToken = activeLoadToken
+    const newCards: DocumentFileCard[] = acceptedToAdd.map((file, idx) => ({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${idx}`,
       file,
       name: file.name,
@@ -187,7 +213,7 @@ async function handleFilesSelected(files: File[]) {
     // Asynchronously render realistic previews for each card with reactive proxy lookups
     for (const card of newCards) {
       const cardId = card.id
-      if (card.file.type.startsWith('image/')) {
+      if (isImageFile(card.file)) {
         const found = documentCards.value.find(c => c.id === cardId)
         if (found) {
           found.thumbnailUrl = URL.createObjectURL(card.file)
@@ -196,10 +222,12 @@ async function handleFilesSelected(files: File[]) {
         }
       } else {
         inspectPdf(card.file).then((inspect) => {
+          if (loadToken !== activeLoadToken) return
           const found = documentCards.value.find(c => c.id === cardId)
           if (found) found.numPages = inspect.numPages
         })
         renderPageThumbnail(card.file, 1, 0.4).then((thumb) => {
+          if (loadToken !== activeLoadToken) return
           const found = documentCards.value.find(c => c.id === cardId)
           if (found) {
             if (thumb) {
@@ -217,42 +245,63 @@ async function handleFilesSelected(files: File[]) {
       }
     }
   } else {
+    const loadToken = ++activeLoadToken
     selectedFiles.value = [files[0]!]
     const targetFile = selectedFiles.value[0]!
 
     // Reset previous results
+    pages.value = []
+    pageRotations.value.clear()
+    totalDocumentPages.value = 0
+    isLoadingThumbnails.value = false
     compressStats.value = null
     imageOutputs.value = []
     excelStats.value = null
     wordStats.value = null
 
-    // If tool uses page grid, inspect & render page previews
-    if (['split', 'rotate', 'remove-pages', 'watermark', 'page-numbers', 'organize'].includes(toolId.value)) {
-      isLoadingThumbnails.value = true
-      const inspect = await inspectPdf(targetFile)
-      totalDocumentPages.value = inspect.numPages
-      splitRange.value = inspect.numPages > 1 ? `1-${Math.min(5, inspect.numPages)}` : '1'
+    const inspect = await inspectPdf(targetFile)
+    if (loadToken !== activeLoadToken) return
 
-      // Initial placeholder pages
+    totalDocumentPages.value = inspect.numPages
+    if (inspect.isEncrypted) {
+      errorMessage.value = 'This PDF is password-protected and cannot be processed in browser.'
+      return
+    }
+
+    if (toolId.value === 'split') {
+      splitRange.value = inspect.numPages > 1 ? `1-${Math.min(5, inspect.numPages)}` : '1'
+    }
+
+    // Only tools that render <PdfPageGrid> need page placeholders & thumbnails
+    if (['rotate', 'remove-pages', 'organize'].includes(toolId.value)) {
+      isLoadingThumbnails.value = true
+
+      // Initial placeholder pages (all pages, even > 60)
       pages.value = Array.from({ length: inspect.numPages }, (_, i) => ({
         pageNumber: i + 1,
         rotation: 0,
         isDeleted: false
       }))
-      pageRotations.value.clear()
 
-      // Asynchronously render high-fidelity canvas page previews
+      // Asynchronously fill canvas previews in-place so >60 pages and user edits are preserved
       renderAllPageThumbnails(targetFile, 60, 0.35).then((renderedPages) => {
-        if (renderedPages.length > 0) {
-          pages.value = renderedPages
+        if (loadToken !== activeLoadToken) return
+        const thumbMap = new Map<number, string>()
+        for (const rp of renderedPages) {
+          if (rp.dataUrl) {
+            thumbMap.set(rp.pageNumber, rp.dataUrl)
+          }
         }
+        pages.value.forEach((p) => {
+          const url = thumbMap.get(p.pageNumber)
+          if (url) {
+            p.dataUrl = url
+          }
+        })
       }).finally(() => {
-        isLoadingThumbnails.value = false
-      })
-    } else {
-      // General inspection
-      inspectPdf(targetFile).then((inspect) => {
-        totalDocumentPages.value = inspect.numPages
+        if (loadToken === activeLoadToken) {
+          isLoadingThumbnails.value = false
+        }
       })
     }
   }
@@ -279,7 +328,8 @@ function handleRotateCard(index: number) {
 }
 
 function handleRemoveCard(index: number) {
-  documentCards.value.splice(index, 1)
+  const [removed] = documentCards.value.splice(index, 1)
+  revokeCardUrl(removed?.thumbnailUrl)
   selectedFiles.value = documentCards.value.map(d => d.file)
   if (documentCards.value.length === 0) {
     resetAll()
@@ -310,22 +360,78 @@ function handleResetEdits() {
 }
 
 function resetAll() {
+  activeLoadToken++
+  documentCards.value.forEach(card => revokeCardUrl(card.thumbnailUrl))
   documentCards.value = []
   selectedFiles.value = []
   pages.value = []
   pageRotations.value.clear()
   totalDocumentPages.value = 0
   isLoadingThumbnails.value = false
+  isWorkbenchDragging.value = false
+  errorMessage.value = null
   compressStats.value = null
   imageOutputs.value = []
   excelStats.value = null
   wordStats.value = null
 }
 
+watch(toolId, () => {
+  resetAll()
+})
+
+onBeforeUnmount(() => {
+  documentCards.value.forEach(card => revokeCardUrl(card.thumbnailUrl))
+})
+
+function onWorkbenchDragEnter(e: DragEvent) {
+  if (!isExternalFileDragEvent(e)) return
+  e.preventDefault()
+  isWorkbenchDragging.value = true
+}
+
+function onWorkbenchDragOver(e: DragEvent) {
+  if (!isExternalFileDragEvent(e)) return
+  e.preventDefault()
+  if (e.dataTransfer) {
+    e.dataTransfer.dropEffect = 'copy'
+  }
+  isWorkbenchDragging.value = true
+}
+
+function onWorkbenchDragLeave(e: DragEvent) {
+  if (workbenchEl.value && e.relatedTarget instanceof Node && workbenchEl.value.contains(e.relatedTarget)) {
+    return
+  }
+  isWorkbenchDragging.value = false
+}
+
+function onWorkbenchDrop(e: DragEvent) {
+  if (!isExternalFileDragEvent(e)) return
+  e.preventDefault()
+  isWorkbenchDragging.value = false
+
+  if (!e.dataTransfer?.files?.length) return
+  const acceptPattern = currentTool.value.accept || '.pdf,application/pdf'
+  const { accepted, rejected } = filterAcceptedFiles(Array.from(e.dataTransfer.files), acceptPattern)
+
+  if (accepted.length === 0) {
+    if (rejected.length > 0) {
+      errorMessage.value = `Unsupported file format (${rejected.map(f => f.name).slice(0, 2).join(', ')}).`
+    }
+    return
+  }
+
+  handleFilesSelected(currentTool.value.multiple ? accepted : [accepted[0]!])
+}
+
 const canExecute = computed(() => {
   if (selectedFiles.value.length === 0) return false
   if (toolId.value === 'split' && !splitRange.value.trim()) return false
   if (toolId.value === 'watermark' && !watermarkText.value.trim()) return false
+  if (['organize', 'rotate', 'remove-pages'].includes(toolId.value)) {
+    return pages.value.length > 0 && pages.value.some(p => !p.isDeleted)
+  }
   return true
 })
 
@@ -340,10 +446,10 @@ async function executeCurrentAction() {
     let outputFilename = `${baseName}_processed.pdf`
 
     if (toolId.value === 'merge') {
-      const orderedFiles = documentCards.value.length > 0
-        ? documentCards.value.map(d => d.file)
-        : selectedFiles.value
-      outputBytes = await mergePdfs(orderedFiles)
+      const orderedEntries = documentCards.value.length > 0
+        ? documentCards.value.map(d => ({ file: d.file, rotation: d.rotation }))
+        : selectedFiles.value.map(f => ({ file: f, rotation: 0 }))
+      outputBytes = await mergePdfs(orderedEntries)
       outputFilename = 'Consolidated_Merged_Document.pdf'
       if (outputBytes) downloadBlob(outputBytes, outputFilename)
     } else if (toolId.value === 'split') {
@@ -403,10 +509,10 @@ async function executeCurrentAction() {
       outputFilename = `${baseName}_numbered.pdf`
       if (outputBytes) downloadBlob(outputBytes, outputFilename)
     } else if (toolId.value === 'images-to-pdf') {
-      const orderedFiles = documentCards.value.length > 0
-        ? documentCards.value.map(d => d.file)
-        : selectedFiles.value
-      outputBytes = await imagesToPdf(orderedFiles)
+      const orderedEntries = documentCards.value.length > 0
+        ? documentCards.value.map(d => ({ file: d.file, rotation: d.rotation }))
+        : selectedFiles.value.map(f => ({ file: f, rotation: 0 }))
+      outputBytes = await imagesToPdf(orderedEntries)
       outputFilename = 'Images_Presentation.pdf'
       if (outputBytes) downloadBlob(outputBytes, outputFilename)
     }
@@ -499,7 +605,12 @@ function copyImageToClipboard(img: PageImageOutput) {
     <!-- Active Workbench Stage -->
     <div
       v-else
-      class="space-y-6"
+      ref="workbenchEl"
+      class="space-y-6 rounded-2xl transition-all"
+      @dragenter="onWorkbenchDragEnter"
+      @dragover="onWorkbenchDragOver"
+      @dragleave="onWorkbenchDragLeave"
+      @drop="onWorkbenchDrop"
     >
       <!-- Multi-File Card Grid (For Merge & Images-to-PDF) -->
       <div
@@ -516,24 +627,25 @@ function copyImageToClipboard(img: PageImageOutput) {
         />
       </div>
 
-      <!-- Single File Selected Strip -->
+      <!-- Single File Selected Strip (Also supports drop to replace) -->
       <div
         v-else
-        class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs flex items-center justify-between"
+        class="bg-white dark:bg-slate-900 border rounded-2xl p-4 shadow-xs flex items-center justify-between transition-all"
+        :class="isWorkbenchDragging ? 'border-2 border-dashed border-primary bg-primary/5' : 'border-slate-200 dark:border-slate-800'"
       >
         <div class="flex items-center gap-3">
           <div class="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
             <UIcon
-              name="i-lucide-file-text"
+              :name="isWorkbenchDragging ? 'i-lucide-file-plus-2' : 'i-lucide-file-text'"
               class="w-5 h-5"
             />
           </div>
           <div>
             <div class="text-xs font-bold text-slate-900 dark:text-slate-100">
-              {{ selectedFiles[0]?.name }}
+              {{ isWorkbenchDragging ? 'Release to replace current document' : selectedFiles[0]?.name }}
             </div>
             <div class="text-[11px] text-slate-400 font-mono">
-              {{ formatBytes(selectedFiles[0]?.size || 0) }} • {{ totalDocumentPages }} pages detected
+              {{ formatBytes(selectedFiles[0]?.size || 0) }} • {{ totalDocumentPages }} pages detected • Drop another PDF to replace
             </div>
           </div>
         </div>
@@ -649,8 +761,11 @@ function copyImageToClipboard(img: PageImageOutput) {
               name="i-lucide-check-circle"
               class="w-4 h-4 text-emerald-500 shrink-0"
             />
-            <span>
+            <span v-if="compressStats.ratioPercent > 0">
               Compressed from <b>{{ formatBytes(compressStats.originalSize) }}</b> down to <b>{{ formatBytes(compressStats.compressedSize) }}</b>. Saved {{ compressStats.savingsFormatted }}!
+            </span>
+            <span v-else>
+              Document is already optimal at <b>{{ formatBytes(compressStats.compressedSize) }}</b>. Downloaded original file intact (0% further reduction).
             </span>
           </div>
           <span class="font-mono font-bold text-sm bg-emerald-200 dark:bg-emerald-900 px-2.5 py-0.5 rounded-full">

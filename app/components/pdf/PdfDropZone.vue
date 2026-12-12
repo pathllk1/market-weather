@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { filterAcceptedFiles } from '../../utils/pdf-files'
 
 const props = withDefaults(
   defineProps<{
@@ -23,7 +24,30 @@ const emit = defineEmits<{
 }>()
 
 const isDragging = ref(false)
+const rejectionNotice = ref<string | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
+const dropZoneEl = ref<HTMLElement | null>(null)
+
+function onDragEnter(e: DragEvent) {
+  e.preventDefault()
+  isDragging.value = true
+}
+
+function onDragOver(e: DragEvent) {
+  e.preventDefault()
+  if (e.dataTransfer) {
+    e.dataTransfer.dropEffect = 'copy'
+  }
+  isDragging.value = true
+}
+
+function onDragLeave(e: DragEvent) {
+  e.preventDefault()
+  if (dropZoneEl.value && e.relatedTarget instanceof Node && dropZoneEl.value.contains(e.relatedTarget)) {
+    return
+  }
+  isDragging.value = false
+}
 
 function handleDrop(e: DragEvent) {
   isDragging.value = false
@@ -43,30 +67,37 @@ function handleFileInput(e: Event) {
 }
 
 function processFiles(incoming: File[]) {
-  const acceptedTypes = props.accept.split(',').map(s => s.trim().toLowerCase())
+  rejectionNotice.value = null
+  const { accepted, rejected } = filterAcceptedFiles(incoming, props.accept)
 
-  const valid = incoming.filter(f => {
-    if (props.accept === '*' || props.accept === '*/*') return true
-    const ext = '.' + f.name.split('.').pop()?.toLowerCase()
-    return acceptedTypes.some(t => t === ext || (t.includes('/') && f.type.toLowerCase().includes(t.replace('/*', ''))))
-  })
+  if (rejected.length > 0 && accepted.length === 0) {
+    rejectionNotice.value = `Unsupported file format (${rejected.map(f => f.name).slice(0, 2).join(', ')}). Accepted: ${props.accept}`
+    return
+  }
 
-  if (valid.length > 0) {
-    emit('filesSelected', valid.slice(0, props.maxFiles))
+  if (rejected.length > 0) {
+    rejectionNotice.value = `Skipped ${rejected.length} unsupported file(s).`
+  }
+
+  if (accepted.length > 0) {
+    const limit = props.multiple ? props.maxFiles : 1
+    emit('filesSelected', accepted.slice(0, limit))
   }
 }
 </script>
 
 <template>
   <div
+    ref="dropZoneEl"
     class="relative rounded-2xl border-2 border-dashed transition-all p-8 sm:p-12 text-center cursor-pointer group"
     :class="
       isDragging
         ? 'border-primary bg-primary/5 dark:bg-primary/10 scale-[1.01]'
         : 'border-slate-200 dark:border-slate-800 hover:border-primary/50 bg-white dark:bg-slate-900 shadow-xs'
     "
-    @dragover.prevent="isDragging = true"
-    @dragleave.prevent="isDragging = false"
+    @dragenter.prevent="onDragEnter"
+    @dragover.prevent="onDragOver"
+    @dragleave.prevent="onDragLeave"
     @drop.prevent="handleDrop"
     @click="fileInput?.click()"
   >
@@ -111,7 +142,13 @@ function processFiles(incoming: File[]) {
           Zero Server Upload
         </span>
       </div>
+
+      <p
+        v-if="rejectionNotice"
+        class="text-xs font-medium text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-1.5"
+      >
+        {{ rejectionNotice }}
+      </p>
     </div>
   </div>
 </template>
-
